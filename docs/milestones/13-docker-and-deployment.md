@@ -112,7 +112,7 @@ Nginx proxies `GET /health` -> `http://backend:8000/health` and `/api/*` -> `htt
 ## Git Synchronization Record
 
 - **Branch name:** `main`
-- **Commit hash:** `pending`
+- **Commit hash:** `f785433`
 - **Commit message:** `feat(docker): add production Dockerfiles, Nginx proxy, docker-compose.yml, and EC2 runbook`
 - **Files included:** `.env.example`, `backend/.dockerignore`, `backend/Dockerfile`, `frontend/.dockerignore`, `frontend/nginx.conf`, `frontend/Dockerfile`, `docker-compose.yml`, `docs/DEPLOYMENT_AWS_EC2.md`, `docs/milestones/13-docker-and-deployment.md`, `docs/PROJECT_STATUS.md`
 - **Tests performed before committing:** `docker compose config --quiet`, `frontend` Docker build, `nginx -t`
