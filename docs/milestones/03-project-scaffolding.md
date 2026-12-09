@@ -141,7 +141,7 @@ None for Milestone 03.
 ## Git Synchronization Record
 
 - **Branch name:** `main`
-- **Commit hash:** `pending`
+- **Commit hash:** `b72e99d`
 - **Commit message:** `feat(infra): scaffold FastAPI backend, PostgreSQL schema/seed, Redis healthcheck, and contracts`
 - **Files included:** `.env.example`, `docker-compose.dev.yml`, `backend/...`, `docs/milestones/03-project-scaffolding.md`, `docs/PROJECT_STATUS.md`
 - **Tests performed before committing:** `seed.py` (x2), `pytest -v` (7/7 passed), live `uvicorn` `/health` smoke test
