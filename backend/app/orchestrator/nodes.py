@@ -177,6 +177,26 @@ class OrchestratorNodes:
         session_state = state["session_state"]
         classification = state["classification"]
 
+        if session_state.auth.failed_attempts >= self._settings.auth_max_failed_attempts:
+            return {
+                "session_state": session_state,
+                "response_text": (
+                    "Verification is locked for this call after too many failed attempts. "
+                    "Please end the call and try again with your registered mobile number."
+                ),
+                "intent": classification.intent,
+                "sub_action": classification.sub_action,
+                "agent_name": "orchestrator",
+                "status": "business_rule_violation",
+                "session_ended": False,
+                "structured_data": {"locked": True},
+                "error": AgentError(
+                    code="auth_locked",
+                    message="Session authentication locked.",
+                    retryable=False,
+                ),
+            }
+
         session_state.context.pending_intent = classification.intent
         session_state.context.pending_sub_action = classification.sub_action or "track"
         session_state.context.pending_user_utterance = state["user_transcript"]
@@ -231,6 +251,8 @@ class OrchestratorNodes:
             session_state.auth.mobile_number = upd.mobile_number
             session_state.auth.mobile_number_masked = upd.mobile_number_masked
             session_state.auth.failed_attempts = upd.failed_attempts
+            if upd.is_authenticated:
+                session_state.context.clarification_count = 0
 
         logger.info(
             "Auth agent executed",

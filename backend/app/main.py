@@ -9,7 +9,7 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.agents import OrderAgent
+from app.agents import AuthAgent, OrderAgent
 from app.api.routes.health import router as health_router
 from app.api.routes.sessions import router as sessions_router
 from app.api.routes.voice import router as voice_router
@@ -22,7 +22,7 @@ from app.core.logging import (
 )
 from app.db.session import create_engine_and_session_factory
 from app.orchestrator import GroqIntentClassifier, OrchestratorGraph
-from app.repositories import OrderRepository
+from app.repositories import CustomerRepository, OrderRepository
 from app.services.redis_client import close_redis_client, create_redis_client
 from app.services.session_store import RedisSessionStore
 from app.services.stt import create_stt_service
@@ -50,13 +50,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             base_url=app_settings.groq_api_base_url,
             timeout_seconds=app_settings.llm_timeout_seconds,
         )
+        customer_repository = CustomerRepository(session_factory=session_factory)
+        auth_agent = AuthAgent(
+            repository=customer_repository,
+            max_failed_attempts=app_settings.auth_max_failed_attempts,
+        )
         order_repository = OrderRepository(session_factory=session_factory)
         order_agent = OrderAgent(repository=order_repository)
         orchestrator = OrchestratorGraph(
             session_store=session_store,
             classifier=intent_classifier,
             settings=app_settings,
-            agents={"order": order_agent},
+            agents={"auth": auth_agent, "order": order_agent},
         )
         stt_service = create_stt_service(app_settings)
         tts_service = create_tts_service(app_settings)
@@ -67,6 +72,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fastapi_app.state.redis_client = redis_client
         fastapi_app.state.session_store = session_store
         fastapi_app.state.intent_classifier = intent_classifier
+        fastapi_app.state.customer_repository = customer_repository
         fastapi_app.state.order_repository = order_repository
         fastapi_app.state.orchestrator = orchestrator
         fastapi_app.state.stt_service = stt_service

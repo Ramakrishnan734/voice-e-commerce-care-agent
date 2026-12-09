@@ -1,5 +1,6 @@
 """PostgreSQL repository package exports."""
 
+from app.repositories.customer_repository import CustomerRepository, normalize_mobile_number
 from app.repositories.order_repository import (
     OrderBusinessRuleError,
     OrderNotFoundError,
@@ -8,8 +9,10 @@ from app.repositories.order_repository import (
 )
 
 __all__ = [
+    "CustomerRepository",
     "OrderBusinessRuleError",
     "OrderNotFoundError",
     "OrderRepository",
+    "normalize_mobile_number",
     "normalize_order_id",
 ]
