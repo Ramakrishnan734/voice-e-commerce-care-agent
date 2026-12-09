@@ -1,0 +1,52 @@
+const API_BASE = (import.meta.env?.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const API_V1 = `${API_BASE}/api/v1`;
+
+async function parseError(response) {
+  let detail = `Request failed (${response.status})`;
+  try {
+    const body = await response.json();
+    if (body?.detail) detail = String(body.detail);
+  } catch {
+    /* ignore non-JSON error bodies */
+  }
+  const error = new Error(detail);
+  error.status = response.status;
+  return error;
+}
+
+export async function startSession(fetchImpl = fetch) {
+  const response = await fetchImpl(`${API_V1}/sessions`, { method: "POST" });
+  if (!response.ok) throw await parseError(response);
+  return response.json();
+}
+
+export async function sendVoiceTurn(sessionId, audioBlob, fetchImpl = fetch) {
+  const form = new FormData();
+  const ext = (audioBlob.type || "audio/webm").includes("mp4")
+    ? "m4a"
+    : (audioBlob.type || "").includes("ogg")
+      ? "ogg"
+      : "webm";
+  form.append("audio", audioBlob, `recording.${ext}`);
+  const response = await fetchImpl(`${API_V1}/sessions/${encodeURIComponent(sessionId)}/voice`, {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) throw await parseError(response);
+  return response.json();
+}
+
+export async function endSession(sessionId, fetchImpl = fetch) {
+  const response = await fetchImpl(`${API_V1}/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok && response.status !== 404) throw await parseError(response);
+  return true;
+}
+
+export function base64ToAudioUrl(audioBase64, mimeType = "audio/mpeg") {
+  const binary = atob(audioBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+}

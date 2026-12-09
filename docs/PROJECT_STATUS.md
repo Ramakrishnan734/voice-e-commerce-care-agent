@@ -17,7 +17,7 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **In Progress — Milestone 07 Complete (Backend Vertical Slice Done); Ready for Milestone 08 (React Frontend)**
+- **Current Overall Status:** **In Progress — Milestone 08 Complete (live browser run pending API keys); Ready for Milestone 09 (Authentication Agent)**
 - **Last Updated:** `2026-12-09`
 
 ---
@@ -25,12 +25,12 @@
 ## B. Overall Progress
 
 - **Total Applicable Milestones:** `14`
-- **Completed:** `7`
+- **Completed:** `8`
 - **In Progress:** `0`
 - **Partially Completed:** `0` *(tracked separately; not counted as Completed)*
 - **Blocked:** `0`
-- **Pending:** `7`
-- **Progress Percentage:** `(7 / 14) × 100 = 50.00%`
+- **Pending:** `6`
+- **Progress Percentage:** `(8 / 14) × 100 = 57.14%`
 - **Calculation Method:** `(Number of Completed milestones / Total applicable milestones) × 100`
 
 ---
@@ -46,7 +46,7 @@
 | 05 | LangGraph Orchestrator, Redis Session & Routing | Completed | [05-orchestrator-and-routing.md](milestones/05-orchestrator-and-routing.md) | `RedisSessionStore`, `POST/DELETE /api/v1/sessions`, pure-LLM `GroqIntentClassifier`, compiled `OrchestratorGraph`, and `11/11` M05 tests passing (`28 passed, 1 skipped` total) |
 | 06 | Order Agent (Vertical Slice Core) | Completed | [06-order-agent.md](milestones/06-order-agent.md) | `OrderRepository` + stateless `OrderAgent` wired into `OrchestratorGraph`, atomic cancel+refund & return rules verified, `10/10` M06 tests passing (`38 passed, 1 skipped` total) |
 | 07 | Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint | Completed | [07-output-tts-pipeline.md](milestones/07-output-tts-pipeline.md) | `ElevenLabsTTSService` with graceful fallback, `POST /api/v1/sessions/{id}/voice` (`VoiceTurnResponse`), and `9/9` M07 tests passing (`47 passed, 2 skipped` total) |
-| 08 | React Frontend & Vertical Slice Verification | Pending | [08-frontend-vertical-slice.md](milestones/08-frontend-vertical-slice.md) | Not started |
+| 08 | React Frontend & Vertical Slice Verification | Completed | [08-frontend-vertical-slice.md](milestones/08-frontend-vertical-slice.md) | Vite React mic UI + API client; `5` vitest tests, `npm run build` OK, CORS test; backend `48 passed, 2 skipped`. Live browser run with real keys still pending |
 | 09 | Authentication Agent | Pending | [09-authentication-agent.md](milestones/09-authentication-agent.md) | Not started |
 | 10 | Complaint Agent | Pending | [10-complaint-agent.md](milestones/10-complaint-agent.md) | Not started |
 | 11 | Refund Agent | Pending | [11-refund-agent.md](milestones/11-refund-agent.md) | Not started |
@@ -59,7 +59,7 @@
 ## D. Current Development Position
 
 - **Current Phase:** Phase 4 — Foundation & Vertical Slice Implementation
-- **Current Milestone:** `07 — Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint` (Completed)
+- **Current Milestone:** `08 — React Frontend & Vertical Slice Verification` (Completed; live browser verification pending API keys)
 - **Already Implemented:**
   - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main`, `.gitignore`, and `origin` remote configured (`main` pushed).
   - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–07 records).
@@ -69,7 +69,7 @@
   - Order Vertical Slice Core (`backend/app/repositories/order_repository.py`, `backend/app/agents/order_agent.py`): transactional `OrderRepository` + stateless `OrderAgent` wired into `OrchestratorGraph`.
   - Output TTS & Voice Endpoint (`backend/app/services/tts/`, `backend/app/api/routes/voice.py`): `ElevenLabsTTSService` (`eleven_flash_v2_5`) with graceful fallback + `POST /api/v1/sessions/{id}/voice` returning `VoiceTurnResponse`, verified with `47/47` active pytest tests passing (`2` live API smoke tests skipped pending `GROQ_API_KEY` / `ELEVENLABS_API_KEY`).
 - **Remaining in Current Milestone:** None.
-- **Immediate Next Action:** Begin **Milestone 08: React Frontend & Vertical Slice Verification**.
+- **Immediate Next Action:** Begin **Milestone 09: Authentication Agent**.
 
 ---
 
@@ -90,7 +90,8 @@
 | Item | Type | Impact | Action Needed |
 |---|---|---|---|
 | `GROQ_API_KEY` & `ELEVENLABS_API_KEY` | External Credentials | Needed for live STT/LLM/TTS tests in M04, M05, M07 | User confirms API keys are ready in `.env` when reaching M04+ |
-| Milestones 08–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
+| Milestones 09–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
+| Live browser E2E run | Verification | M08 verified by unit tests/build only | Add `GROQ_API_KEY` + `ELEVENLABS_API_KEY` to `.env`, run backend + `npm run dev`, speak "Where is my order ORD-1002?" |
 
 ---
 
@@ -128,7 +129,15 @@
   ```bash
   cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
   ```
-- **4. Run test suite (`47 passed, 2 skipped` without external API keys):**
+- **4. Run test suites:** backend `48 passed, 2 skipped` (without external API keys); frontend `5 passed`:
+  ```bash
+  cd backend && .venv/bin/pytest -v
+  cd frontend && npm install && npm test
+  ```
+- **4b. Run the frontend (needs backend on :8000):**
+  ```bash
+  cd frontend && npm run dev   # http://127.0.0.1:5173
+  ```
   ```bash
   cd backend && .venv/bin/pytest -v
   ```
@@ -142,5 +151,5 @@
 
 ## J. Next Steps
 
-1. Proceed to **Milestone 08: React Frontend & Vertical Slice Verification**.
-2. Populate `GROQ_API_KEY` and `ELEVENLABS_API_KEY` in `.env` whenever ready for live API verification.
+1. Proceed to **Milestone 09: Authentication Agent**.
+2. Populate `GROQ_API_KEY` and `ELEVENLABS_API_KEY` in `.env` to run the live browser vertical-slice check.

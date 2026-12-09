@@ -248,6 +248,27 @@ async def test_voice_turn_rejects_unsupported_mime_and_unknown_session(
 
 
 @pytest.mark.asyncio
+async def test_cors_allows_frontend_origin_for_voice_and_sessions(voice_app_and_client) -> None:
+    _, client = voice_app_and_client
+    for path in ("/api/v1/sessions", "/api/v1/sessions/abc/voice"):
+        resp = await client.options(
+            path,
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+    blocked = await client.options(
+        "/api/v1/sessions",
+        headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"},
+    )
+    assert "access-control-allow-origin" not in blocked.headers
+
+
+@pytest.mark.asyncio
 async def test_voice_turn_goodbye_deletes_session(voice_app_and_client) -> None:
     app, client = voice_app_and_client
     app.state.stt_service = _StubSTT(
