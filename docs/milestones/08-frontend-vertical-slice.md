@@ -100,7 +100,7 @@ Depends on M07 (`/voice` endpoint, `VoiceTurnResponse`) and M05 (session API). B
 ## Git Synchronization Record
 
 - **Branch name:** `main`
-- **Commit hash:** `pending`
+- **Commit hash:** `19e324b`
 - **Commit message:** `feat(frontend): add React mic-button call UI and API client`
 - **Tests performed before committing:** `npm test` (5 passed), `npm run build`, backend `pytest` (48 passed, 2 skipped)
 - **Push status:** Pushed to `origin/main`
