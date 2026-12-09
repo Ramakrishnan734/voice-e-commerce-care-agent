@@ -11,13 +11,13 @@
 - **Current Approved Technology Stack:**
   - **Frontend:** React (Vite)
   - **Backend:** Python 3.12 + FastAPI
-  - **Speech-to-Text:** Whisper (Groq `whisper-large-v3-turbo` proposed)
+  - **Speech-to-Text:** Whisper — Groq Whisper API (`whisper-large-v3-turbo`) behind swappable `STTService`
   - **AI Orchestration:** LangGraph + Groq
   - **Text-to-Speech:** ElevenLabs
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **In Progress — Phase 2/3 Architecture & Roadmap Review** (no application code written yet, per Phase 1–3 gating rules)
+- **Current Overall Status:** **In Progress — Milestone 03 (Project Scaffolding & Infrastructure)**
 - **Last Updated:** `2026-12-09`
 
 ---
@@ -25,12 +25,12 @@
 ## B. Overall Progress
 
 - **Total Applicable Milestones:** `14`
-- **Completed:** `1`
-- **In Progress:** `0`
-- **Partially Completed:** `1` *(tracked separately; not counted as Completed)*
+- **Completed:** `2`
+- **In Progress:** `1`
+- **Partially Completed:** `0` *(tracked separately; not counted as Completed)*
 - **Blocked:** `0`
-- **Pending:** `12`
-- **Progress Percentage:** `(1 / 14) × 100 = 7.14%`
+- **Pending:** `11`
+- **Progress Percentage:** `(2 / 14) × 100 = 14.29%`
 - **Calculation Method:** `(Number of Completed milestones / Total applicable milestones) × 100`
 
 ---
@@ -40,7 +40,7 @@
 | Milestone No. | Milestone | Status | Milestone Documentation | Completion Evidence |
 |---|---|---|---|---|
 | 01 | Project Analysis | Completed | [01-project-analysis.md](milestones/01-project-analysis.md) | `docs/01-project-analysis.md` complete (all 12 sections); repo & Git `main` initialized; committed (`f724b64`), not pushed (no remote) |
-| 02 | Architecture Validation & Roadmap | Partially Completed | [02-architecture-validation.md](milestones/02-architecture-validation.md) | Gaps 1–9, DB schema, contracts, and 14-milestone roadmap drafted; awaiting user approval on flagged decisions |
+| 02 | Architecture Validation & Roadmap | Completed | [02-architecture-validation.md](milestones/02-architecture-validation.md) | Gaps 1–9, DB schema, contracts, and 14-milestone roadmap approved by user; remote `origin` configured and `main` pushed |
 | 03 | Project Scaffolding & Infrastructure | Pending | [03-project-scaffolding.md](milestones/03-project-scaffolding.md) | Not started |
 | 04 | Input Audio Pipeline (Whisper STT) | Pending | [04-input-audio-pipeline.md](milestones/04-input-audio-pipeline.md) | Not started |
 | 05 | LangGraph Orchestrator, Redis Session & Routing | Pending | [05-orchestrator-and-routing.md](milestones/05-orchestrator-and-routing.md) | Not started |
@@ -58,8 +58,8 @@
 
 ## D. Current Development Position
 
-- **Current Phase:** Phase 2 (Architecture Validation) & Phase 3 (Implementation Roadmap) Sign-off
-- **Current Milestone:** `02 — Architecture Validation & Roadmap` (Partially Completed)
+- **Current Phase:** Phase 4 — Foundation & Vertical Slice Implementation
+- **Current Milestone:** `03 — Project Scaffolding & Infrastructure` (In Progress)
 - **Already Implemented:**
   - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main` and `.gitignore`.
   - Original system design archived in `docs/00-original-system-design.md`.
@@ -67,14 +67,15 @@
   - Complete Phase 2 gap analysis & contracts in `docs/02-architecture-finalization.md`.
   - Complete Phase 3 14-milestone roadmap in `docs/03-implementation-roadmap.md`.
   - Milestone 01 & 02 docs created.
-- **Remaining in Current Milestone:** User approval on the flagged architectural decisions and roadmap.
-- **Immediate Next Action:** Receive user approval (plus GitHub remote URL) and begin **Milestone 03: Project Scaffolding & Infrastructure**.
+- **Remaining in Current Milestone:** Scaffold FastAPI backend, PostgreSQL schema/seed, Redis healthcheck, and contracts.
+- **Immediate Next Action:** Implement **Milestone 03: Project Scaffolding & Infrastructure**.
 
 ---
 
 ## E. Completed Milestones Summary
 
 - **Milestone 01 — Project Analysis ([01-project-analysis.md](milestones/01-project-analysis.md)):** Verified local dev toolchain, initialized Git repository on `main`, created `.gitignore`, archived the supplied system design, and completed the 12-section Phase 1 technical analysis.
+- **Milestone 02 — Architecture Validation & Roadmap ([02-architecture-validation.md](milestones/02-architecture-validation.md)):** Resolved Gaps 1–9, finalized DB schema, contracts, LangGraph topology, and 14-milestone roadmap; obtained user approval on Groq Whisper STT, read-only `order.track` auth policy, and `VoiceTurnResponse` envelope; configured GitHub `origin` remote.
 
 ---
 
@@ -82,10 +83,8 @@
 
 | Item | Type | Impact | Action Needed |
 |---|---|---|---|
-| User approval on 4 architectural decisions | Decision Gate | Gates start of Milestone 03 coding | User reviews and approves Whisper runtime, auth policy, REST JSON audio envelope, and 14-milestone roadmap |
-| GitHub remote repository URL | Git / Backup | Cannot push `main` to GitHub yet | User provides GitHub repository URL |
 | `GROQ_API_KEY` & `ELEVENLABS_API_KEY` | External Credentials | Needed for live STT/LLM/TTS tests in M04, M05, M07 | User confirms API keys are ready in `.env` when reaching M04+ |
-| Milestones 03–14 | Pending Work | Full application implementation & deployment | Execute sequentially after M02 approval |
+| Milestones 03–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
 
 ---
 
@@ -96,7 +95,6 @@
 | Mobile-number-only auth (no OTP) | Medium (Intentional Scope) | Auth Agent | Documented in Gap 2 | Retain for MVP with 3-attempt cap & log masking; document OTP upgrade path |
 | Sequential REST audio latency (~2.2s–4.5s) | Low (Design Constraint) | End-to-End Pipeline | Documented in Gap 7 | Use Groq Turbo/Flash & ElevenLabs Flash v2.5; instrument per-stage `latency_ms` |
 | Default `python3` is 3.14.7 locally | Low | Backend Environment | Resolved by pinning 3.12 | Use `/opt/homebrew/bin/python3.12` (3.12.14) locally and `python:3.12-slim` in Docker |
-| No remote GitHub repo configured | Low | Git Backup | Pending user input | Add `origin` remote once user supplies URL |
 
 ---
 
@@ -125,7 +123,5 @@ No runnable application code exists yet (project is at Phase 1–3 documentation
 
 ## J. Next Steps
 
-1. Review and approve the 4 flagged decisions in `docs/02-architecture-finalization.md` and `docs/03-implementation-roadmap.md`.
-2. Provide the GitHub repository URL so `origin` can be configured and `main` pushed.
-3. Open `/Users/rk/Desktop/voice-ecommerce-care-agent` as the active workspace in Antigravity.
-4. Proceed to **Milestone 03: Project Scaffolding & Infrastructure**.
+1. Complete **Milestone 03: Project Scaffolding & Infrastructure**.
+2. Proceed to **Milestone 04: Input Audio Pipeline (Whisper STT)** once M03 is verified.

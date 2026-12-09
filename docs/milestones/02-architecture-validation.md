@@ -78,7 +78,7 @@ Specification-only milestone. Finalized multi-turn and voice-turn data flows are
 |---|---|---|---|---|
 | Gap coverage check | Audit `02-architecture-finalization.md` against Gaps 1–9 | All 9 gaps have all 7 subsections | All 9 gaps verified with all 7 subsections | Passed |
 | Roadmap consistency check | Compare 14 milestones across `03-implementation-roadmap.md` and `PROJECT_STATUS.md` | Identical numbering, names, and doc paths | Verified 100% consistent | Passed |
-| User approval gate | Present flagged decisions to user | User approves or adjusts decisions | Pending user review | Pending |
+| User approval gate | Present flagged decisions to user | User approves or adjusts decisions | User approved Groq Whisper API, read-only `order.track` by explicit `order_id` auth policy, `VoiceTurnResponse` JSON envelope, 14-milestone roadmap, and GitHub remote `https://github.com/Ramakrishnan734/voice-e-commerce-care-agent.git` | Passed |
 
 ---
 
@@ -99,21 +99,16 @@ Specification-only milestone. Finalized multi-turn and voice-turn data flows are
 
 ## 13. Pending Work
 
-- Obtain user review and approval on:
-  1. Groq Whisper API (`whisper-large-v3-turbo`) vs. local `faster-whisper`.
-  2. Read-only `order.track` by explicit Order ID auth policy.
-  3. `VoiceTurnResponse` JSON envelope (`audio_base64` + metadata + TTS fallback) vs. raw `audio/mpeg`.
-  4. 14-milestone vertical-slice-first roadmap.
-  5. GitHub remote repository URL for pushing `main`.
+None for Milestone 02.
 
 ---
 
 ## 14. Completion Status
 
-- **Status:** **Partially Completed**
-- **Verification Evidence:** `02-architecture-finalization.md`, `03-implementation-roadmap.md`, and `PROJECT_STATUS.md` created and cross-checked for consistency.
-- **Remaining Tasks:** User approval of the flagged architectural decisions and roadmap.
-- **Next Milestone:** Milestone 03 — Project Scaffolding & Infrastructure (`docs/milestones/03-project-scaffolding.md`) once approved.
+- **Status:** **Completed**
+- **Verification Evidence:** `02-architecture-finalization.md`, `03-implementation-roadmap.md`, and `PROJECT_STATUS.md` created, cross-checked, and approved by user.
+- **Remaining Tasks:** None.
+- **Next Milestone:** Milestone 03 — Project Scaffolding & Infrastructure (`docs/milestones/03-project-scaffolding.md`).
 
 ---
 
@@ -124,4 +119,4 @@ Specification-only milestone. Finalized multi-turn and voice-turn data flows are
 - **Commit message:** `docs: initialize repository with project analysis, architecture validation, and roadmap`
 - **Files included:** `docs/02-architecture-finalization.md`, `docs/03-implementation-roadmap.md`, `docs/PROJECT_STATUS.md`, `docs/milestones/02-architecture-validation.md`
 - **Tests performed before committing:** Gap coverage audit, cross-document milestone consistency check
-- **Push status:** Not pushed — no remote GitHub repository URL configured yet
+- **Push status:** Pushed to `origin/main` (`https://github.com/Ramakrishnan734/voice-e-commerce-care-agent.git`)

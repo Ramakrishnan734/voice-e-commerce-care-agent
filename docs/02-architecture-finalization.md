@@ -1,6 +1,6 @@
 # Phase 2: Architecture Finalization & Gap Analysis
 
-> **Status:** Drafted — Awaiting User Review & Approval on Flagged Decisions  
+> **Status:** Approved (2026-12-09)  
 > **Baseline:** [00-original-system-design.md](00-original-system-design.md) & [01-project-analysis.md](01-project-analysis.md)  
 > **Date:** 2026-12-09
 
@@ -81,7 +81,7 @@ The following core architectural principles from [00-original-system-design.md](
    - Spoken mobile normalization (strip `+91`, spaces, hyphens -> 10 digits).
    - Maximum `3` failed verification attempts per session before locking auth for that session.
    - Automatic masking in logs (`******3210`).
-   - **Authorization Policy *(Flagged for User Approval)*:**
+   - **Authorization Policy *(Approved)*:**
      - **Read-only `order.track` with explicit `order_id`:** Allowed without prior auth (returns shipping status only; **no** street address, phone, or PII) so the Milestone 06–08 vertical slice works cleanly before Auth Agent (Milestone 09) is built. Controlled by `REQUIRE_AUTH_FOR_ORDER_TRACK_BY_ID=false` (default).
      - **Personal order listing (no `order_id`), `order.cancel`, `order.return`, all `complaint` actions, and all `refund` actions:** Require `auth.is_authenticated == True` (plus ownership verification against `customer_id`).
 5. **Reason for choosing it:** Preserves the original design without external SMS gateway costs while demonstrating clear security awareness, backend ownership checks, and an explicit production upgrade path (SMS OTP + signed session tokens + rate limiting).
@@ -238,13 +238,13 @@ The following core architectural principles from [00-original-system-design.md](
 
 ## Section C: Supplementary Technical Decisions & Finalized Contracts
 
-### C.1 Whisper STT Runtime *(Flagged for User Approval)*
-- **Recommended:** **Groq Whisper API (`whisper-large-v3-turbo`)** behind an abstract `STTService` interface.
+### C.1 Whisper STT Runtime *(Approved)*
+- **Approved:** **Groq Whisper API (`whisper-large-v3-turbo`)** behind an abstract `STTService` interface.
 - **Alternative:** Local `faster-whisper` running inside the FastAPI container.
 - **Why recommended:** Reuses existing `GROQ_API_KEY`, achieves ~0.5s transcription latency, keeps Docker images small (~300 MB vs. multi-GB PyTorch/CUDA), and avoids RAM OOM on small AWS EC2 instances (`t3.small`/`t3.medium`). Swappable later via `STT_PROVIDER` env var.
 
-### C.2 REST Audio Response Envelope *(Flagged for User Approval)*
-- **Recommended:** Return `application/json` (`VoiceTurnResponse`) containing `audio_base64`, `audio_mime_type: "audio/mpeg"`, `tts_fallback`, `transcript`, `response_text`, `intent`, `agent`, `status`, `session_ended`, `structured_data`, `latency_ms`, and `error`.
+### C.2 REST Audio Response Envelope *(Approved)*
+- **Approved:** Return `application/json` (`VoiceTurnResponse`) containing `audio_base64`, `audio_mime_type: "audio/mpeg"`, `tts_fallback`, `transcript`, `response_text`, `intent`, `agent`, `status`, `session_ended`, `structured_data`, `latency_ms`, and `error`.
 - **Alternative:** Return raw `audio/mpeg` bytes with metadata stuffed into HTTP headers.
 - **Why recommended:** Allows the React UI to play audio immediately while also displaying transcript/reply text, gracefully falling back to text if ElevenLabs fails, and avoiding HTTP header encoding/size limits.
 
