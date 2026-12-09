@@ -1,0 +1,130 @@
+"""Structured JSON logging with request/session context and automatic PII masking."""
+
+from contextvars import ContextVar
+from datetime import datetime, timezone
+import json
+import logging
+import re
+import sys
+from typing import Any, Optional
+
+request_id_ctx: ContextVar[Optional[str]] = ContextVar("request_id", default=None)
+session_id_ctx: ContextVar[Optional[str]] = ContextVar("session_id", default=None)
+
+_SENSITIVE_KEY_NAMES = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "groq_api_key",
+        "elevenlabs_api_key",
+    }
+)
+_PHONE_KEY_NAMES = frozenset({"mobile", "mobile_number", "phone", "phone_number"})
+
+_INDIAN_OR_PLUS_PHONE_RE = re.compile(r"(?<!\w)(?:\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?!\w)")
+_GENERIC_10_DIGIT_RE = re.compile(r"(?<!\w)\d{10}(?!\w)")
+
+
+def set_request_id(request_id: Optional[str]) -> None:
+    """Bind correlation request_id to the current async context."""
+    request_id_ctx.set(request_id)
+
+
+def set_session_id(session_id: Optional[str]) -> None:
+    """Bind session_id to the current async context."""
+    session_id_ctx.set(session_id)
+
+
+def get_request_id() -> Optional[str]:
+    """Return the current context's request_id."""
+    return request_id_ctx.get()
+
+
+def get_session_id() -> Optional[str]:
+    """Return the current context's session_id."""
+    return session_id_ctx.get()
+
+
+def clear_request_context() -> None:
+    """Reset request_id and session_id context variables."""
+    request_id_ctx.set(None)
+    session_id_ctx.set(None)
+
+
+def mask_mobile_number(value: str) -> str:
+    """Mask a mobile number so only the last 4 digits remain visible (e.g. ******3210)."""
+    digits = re.sub(r"\D", "", value)
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    if len(digits) >= 4:
+        return f"******{digits[-4:]}"
+    return "****"
+
+
+def sanitize_log_text(text: str) -> str:
+    """Mask mobile numbers embedded in free-form log strings."""
+    masked = _INDIAN_OR_PLUS_PHONE_RE.sub(lambda m: mask_mobile_number(m.group(0)), text)
+    return _GENERIC_10_DIGIT_RE.sub(lambda m: mask_mobile_number(m.group(0)), masked)
+
+
+def sanitize_log_payload(obj: Any) -> Any:
+    """Recursively redact sensitive keys and mask mobile numbers in structured log data."""
+    if isinstance(obj, dict):
+        sanitized: dict[str, Any] = {}
+        for key, val in obj.items():
+            key_lower = str(key).lower()
+            if key_lower in _SENSITIVE_KEY_NAMES:
+                sanitized[key] = "[REDACTED]"
+            elif key_lower in _PHONE_KEY_NAMES and isinstance(val, str):
+                sanitized[key] = mask_mobile_number(val)
+            else:
+                sanitized[key] = sanitize_log_payload(val)
+        return sanitized
+    if isinstance(obj, list):
+        return [sanitize_log_payload(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [sanitize_log_payload(item) for item in obj]
+    if isinstance(obj, str):
+        return sanitize_log_text(obj)
+    return obj
+
+
+class JsonFormatter(logging.Formatter):
+    """Formats Python log records as single-line JSON with context and PII masking."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "event": getattr(record, "event", "app.log"),
+            "message": sanitize_log_text(record.getMessage()),
+            "request_id": get_request_id(),
+            "session_id": get_session_id(),
+        }
+
+        extra_data = getattr(record, "data", None)
+        if extra_data is not None:
+            payload["data"] = sanitize_log_payload(extra_data)
+
+        if record.exc_info:
+            payload["exception"] = sanitize_log_text(self.formatException(record.exc_info))
+
+        return json.dumps(payload, default=str, ensure_ascii=False)
+
+
+def configure_logging(log_level: str = "INFO") -> None:
+    """Configure root logging with JsonFormatter on stdout."""
+    root_logger = logging.getLogger()
+    root_logger.setLevel(log_level.upper())
+
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+
+    root_logger.handlers.clear()
+    root_logger.addHandler(handler)

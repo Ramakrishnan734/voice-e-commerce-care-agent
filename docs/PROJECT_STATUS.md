@@ -17,7 +17,7 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **In Progress — Milestone 03 (Project Scaffolding & Infrastructure)**
+- **Current Overall Status:** **In Progress — Milestone 03 Complete; Ready for Milestone 04 (Whisper STT)**
 - **Last Updated:** `2026-12-09`
 
 ---
@@ -25,12 +25,12 @@
 ## B. Overall Progress
 
 - **Total Applicable Milestones:** `14`
-- **Completed:** `2`
-- **In Progress:** `1`
+- **Completed:** `3`
+- **In Progress:** `0`
 - **Partially Completed:** `0` *(tracked separately; not counted as Completed)*
 - **Blocked:** `0`
 - **Pending:** `11`
-- **Progress Percentage:** `(2 / 14) × 100 = 14.29%`
+- **Progress Percentage:** `(3 / 14) × 100 = 21.43%`
 - **Calculation Method:** `(Number of Completed milestones / Total applicable milestones) × 100`
 
 ---
@@ -41,7 +41,7 @@
 |---|---|---|---|---|
 | 01 | Project Analysis | Completed | [01-project-analysis.md](milestones/01-project-analysis.md) | `docs/01-project-analysis.md` complete (all 12 sections); repo & Git `main` initialized; committed (`f724b64`), not pushed (no remote) |
 | 02 | Architecture Validation & Roadmap | Completed | [02-architecture-validation.md](milestones/02-architecture-validation.md) | Gaps 1–9, DB schema, contracts, and 14-milestone roadmap approved by user; remote `origin` configured and `main` pushed |
-| 03 | Project Scaffolding & Infrastructure | Pending | [03-project-scaffolding.md](milestones/03-project-scaffolding.md) | Not started |
+| 03 | Project Scaffolding & Infrastructure | Completed | [03-project-scaffolding.md](milestones/03-project-scaffolding.md) | Python 3.12 FastAPI app, JSON logging, Pydantic contracts, Postgres schema/seed, Redis client, `/health` (`200`), and `7/7` pytest tests passing |
 | 04 | Input Audio Pipeline (Whisper STT) | Pending | [04-input-audio-pipeline.md](milestones/04-input-audio-pipeline.md) | Not started |
 | 05 | LangGraph Orchestrator, Redis Session & Routing | Pending | [05-orchestrator-and-routing.md](milestones/05-orchestrator-and-routing.md) | Not started |
 | 06 | Order Agent (Vertical Slice Core) | Pending | [06-order-agent.md](milestones/06-order-agent.md) | Not started |
@@ -59,16 +59,13 @@
 ## D. Current Development Position
 
 - **Current Phase:** Phase 4 — Foundation & Vertical Slice Implementation
-- **Current Milestone:** `03 — Project Scaffolding & Infrastructure` (In Progress)
+- **Current Milestone:** `03 — Project Scaffolding & Infrastructure` (Completed)
 - **Already Implemented:**
-  - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main` and `.gitignore`.
-  - Original system design archived in `docs/00-original-system-design.md`.
-  - Complete Phase 1 analysis in `docs/01-project-analysis.md`.
-  - Complete Phase 2 gap analysis & contracts in `docs/02-architecture-finalization.md`.
-  - Complete Phase 3 14-milestone roadmap in `docs/03-implementation-roadmap.md`.
-  - Milestone 01 & 02 docs created.
-- **Remaining in Current Milestone:** Scaffold FastAPI backend, PostgreSQL schema/seed, Redis healthcheck, and contracts.
-- **Immediate Next Action:** Implement **Milestone 03: Project Scaffolding & Infrastructure**.
+  - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main`, `.gitignore`, and `origin` remote configured (`main` pushed).
+  - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–03 records).
+  - Backend scaffolding (`backend/`): Python 3.12 venv, `Settings`, structured JSON logging with PII masking, Pydantic v2 `AgentInput`/`AgentOutput`/`SessionState` contracts, PostgreSQL 4-table schema + idempotent seeder, async Redis client, `GET /health`, and `7/7` passing pytest tests.
+- **Remaining in Current Milestone:** None.
+- **Immediate Next Action:** Begin **Milestone 04: Input Audio Pipeline (Whisper STT)**.
 
 ---
 
@@ -76,6 +73,7 @@
 
 - **Milestone 01 — Project Analysis ([01-project-analysis.md](milestones/01-project-analysis.md)):** Verified local dev toolchain, initialized Git repository on `main`, created `.gitignore`, archived the supplied system design, and completed the 12-section Phase 1 technical analysis.
 - **Milestone 02 — Architecture Validation & Roadmap ([02-architecture-validation.md](milestones/02-architecture-validation.md)):** Resolved Gaps 1–9, finalized DB schema, contracts, LangGraph topology, and 14-milestone roadmap; obtained user approval on Groq Whisper STT, read-only `order.track` auth policy, and `VoiceTurnResponse` envelope; configured GitHub `origin` remote.
+- **Milestone 03 — Project Scaffolding & Infrastructure ([03-project-scaffolding.md](milestones/03-project-scaffolding.md)):** Scaffolded FastAPI backend on Python 3.12, implemented config/JSON logging/contracts, PostgreSQL 4-table schema + idempotent seed (`3` customers, `6` orders, `1` complaint, `2` refunds), Redis client, Docker Compose dev stack, `/health` endpoint, and verified `7/7` pytest tests.
 
 ---
 
@@ -84,7 +82,7 @@
 | Item | Type | Impact | Action Needed |
 |---|---|---|---|
 | `GROQ_API_KEY` & `ELEVENLABS_API_KEY` | External Credentials | Needed for live STT/LLM/TTS tests in M04, M05, M07 | User confirms API keys are ready in `.env` when reaching M04+ |
-| Milestones 03–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
+| Milestones 04–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
 
 ---
 
@@ -94,6 +92,7 @@
 |---|---|---|---|---|
 | Mobile-number-only auth (no OTP) | Medium (Intentional Scope) | Auth Agent | Documented in Gap 2 | Retain for MVP with 3-attempt cap & log masking; document OTP upgrade path |
 | Sequential REST audio latency (~2.2s–4.5s) | Low (Design Constraint) | End-to-End Pipeline | Documented in Gap 7 | Use Groq Turbo/Flash & ElevenLabs Flash v2.5; instrument per-stage `latency_ms` |
+| Local dev Postgres mapped to host port `5433` | Low | Local Dev Docker Compose | Resolved | Mapped `voicecare-postgres-dev` to `5433:5432` to avoid colliding with another running container on `5432` |
 | Default `python3` is 3.14.7 locally | Low | Backend Environment | Resolved by pinning 3.12 | Use `/opt/homebrew/bin/python3.12` (3.12.14) locally and `python:3.12-slim` in Docker |
 
 ---
@@ -109,19 +108,31 @@
 
 ## I. How to Run the Current Project
 
-No runnable application code exists yet (project is at Phase 1–3 documentation and architecture sign-off).
-
-- **Verified Local Prerequisites:**
-  - `git` `2.55.0`
-  - `python3.12` `3.12.14` (`/opt/homebrew/bin/python3.12`)
-  - `node` `v26.13.1` / `npm` `11.20.0`
-  - `docker` `29.9.3`
-  - `psql`
-- **Startup / Test Commands:** Will be added here as Milestone 03+ are implemented and verified.
+- **1. Start local PostgreSQL (`5433`) & Redis (`6379`):**
+  ```bash
+  docker compose -f docker-compose.dev.yml up -d
+  ```
+- **2. Seed PostgreSQL (idempotent):**
+  ```bash
+  cd backend && PYTHONPATH=. .venv/bin/python -m app.db.seed
+  ```
+- **3. Run FastAPI server:**
+  ```bash
+  cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+  ```
+- **4. Run test suite (`7/7` passing):**
+  ```bash
+  cd backend && .venv/bin/pytest -v
+  ```
+- **5. Verify health endpoint:**
+  ```bash
+  curl http://127.0.0.1:8000/health
+  # Expected: {"status":"ok","postgres":"ok","redis":"ok"}
+  ```
 
 ---
 
 ## J. Next Steps
 
-1. Complete **Milestone 03: Project Scaffolding & Infrastructure**.
-2. Proceed to **Milestone 04: Input Audio Pipeline (Whisper STT)** once M03 is verified.
+1. Confirm whether `GROQ_API_KEY` is ready in `.env` for live Whisper STT verification.
+2. Proceed to **Milestone 04: Input Audio Pipeline (Whisper STT)**.

@@ -1,0 +1,87 @@
+"""FastAPI application factory, lifespan management, CORS, and request correlation."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import logging
+from typing import Optional
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.routes.health import router as health_router
+from app.core.config import Settings, get_settings
+from app.core.logging import (
+    clear_request_context,
+    configure_logging,
+    set_request_id,
+    set_session_id,
+)
+from app.db.session import create_engine_and_session_factory
+from app.services.redis_client import close_redis_client, create_redis_client
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings: Optional[Settings] = None) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    app_settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+        configure_logging(app_settings.log_level)
+        engine, session_factory = create_engine_and_session_factory(app_settings.database_url)
+        redis_client = create_redis_client(app_settings.redis_url)
+
+        fastapi_app.state.settings = app_settings
+        fastapi_app.state.db_engine = engine
+        fastapi_app.state.db_session_factory = session_factory
+        fastapi_app.state.redis_client = redis_client
+
+        logger.info(
+            "FastAPI application started",
+            extra={
+                "event": "app.startup",
+                "data": {"env": app_settings.app_env, "version": app_settings.app_version},
+            },
+        )
+        try:
+            yield
+        finally:
+            await close_redis_client(redis_client)
+            await engine.dispose()
+            logger.info("FastAPI application stopped", extra={"event": "app.shutdown"})
+
+    fastapi_app = FastAPI(
+        title=app_settings.app_name,
+        version=app_settings.app_version,
+        lifespan=lifespan,
+    )
+
+    fastapi_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=app_settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @fastapi_app.middleware("http")
+    async def request_context_middleware(request: Request, call_next):
+        request_id = request.headers.get("X-Request-ID") or uuid4().hex
+        session_id = request.headers.get("X-Session-ID") or request.path_params.get("session_id")
+        set_request_id(request_id)
+        if session_id:
+            set_session_id(str(session_id))
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = request_id
+            return response
+        finally:
+            clear_request_context()
+
+    fastapi_app.include_router(health_router)
+    return fastapi_app
+
+
+app = create_app()
