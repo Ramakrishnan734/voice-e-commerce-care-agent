@@ -17,7 +17,7 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **In Progress — Milestone 10 Complete; Ready for Milestone 11 (Refund Agent)**
+- **Current Overall Status:** **In Progress — Milestone 11 Complete (All 4 Sub-Agents Done); Ready for Milestone 12 (E2E Testing & Hardening)**
 - **Last Updated:** `2026-12-09`
 
 ---
@@ -25,12 +25,12 @@
 ## B. Overall Progress
 
 - **Total Applicable Milestones:** `14`
-- **Completed:** `10`
+- **Completed:** `11`
 - **In Progress:** `0`
 - **Partially Completed:** `0` *(tracked separately; not counted as Completed)*
 - **Blocked:** `0`
-- **Pending:** `4`
-- **Progress Percentage:** `(10 / 14) × 100 = 71.43%`
+- **Pending:** `3`
+- **Progress Percentage:** `(11 / 14) × 100 = 78.57%`
 - **Calculation Method:** `(Number of Completed milestones / Total applicable milestones) × 100`
 
 ---
@@ -49,7 +49,7 @@
 | 08 | React Frontend & Vertical Slice Verification | Completed | [08-frontend-vertical-slice.md](milestones/08-frontend-vertical-slice.md) | Vite React mic UI + API client; `5` vitest tests, `npm run build` OK, CORS test; backend `48 passed, 2 skipped`. Live browser run with real keys still pending |
 | 09 | Authentication Agent | Completed | [09-authentication-agent.md](milestones/09-authentication-agent.md) | `CustomerRepository` + stateless `AuthAgent` wired into `OrchestratorGraph`, 3-attempt lockout & post-auth resume verified, `8/8` M09 tests passing (`56 passed, 2 skipped` total) |
 | 10 | Complaint Agent | Completed | [10-complaint-agent.md](milestones/10-complaint-agent.md) | `ComplaintRepository` (`complaint_ticket_seq` `CMP-XXXX`, duplicate check) + stateless `ComplaintAgent` wired into `OrchestratorGraph`, `8/8` M10 tests passing (`64 passed, 2 skipped` total) |
-| 11 | Refund Agent | Pending | [11-refund-agent.md](milestones/11-refund-agent.md) | Not started |
+| 11 | Refund Agent | Completed | [11-refund-agent.md](milestones/11-refund-agent.md) | `RefundRepository` (SLA escalation rules) + stateless `RefundAgent` wired into `OrchestratorGraph`, `6/6` M11 tests passing (`70 passed, 2 skipped` total) |
 | 12 | End-to-End Testing & Hardening | Pending | [12-end-to-end-testing.md](milestones/12-end-to-end-testing.md) | Not started |
 | 13 | Dockerization & AWS EC2 Deployment | Pending | [13-docker-and-deployment.md](milestones/13-docker-and-deployment.md) | Not started |
 | 14 | Final Validation & Portfolio Handoff | Pending | [14-final-validation.md](milestones/14-final-validation.md) | Not started |
@@ -59,7 +59,7 @@
 ## D. Current Development Position
 
 - **Current Phase:** Phase 4 — Foundation & Vertical Slice Implementation
-- **Current Milestone:** `10 — Complaint Agent` (Completed)
+- **Current Milestone:** `11 — Refund Agent` (Completed)
 - **Already Implemented:**
   - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main`, `.gitignore`, and `origin` remote configured (`main` pushed).
   - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–09 records).
@@ -70,9 +70,10 @@
   - Output TTS & Voice Endpoint (`backend/app/services/tts/`, `backend/app/api/routes/voice.py`): `ElevenLabsTTSService` (`eleven_flash_v2_5`) with graceful fallback + `POST /api/v1/sessions/{id}/voice` returning `VoiceTurnResponse`.
   - React Frontend (`frontend/`): Vite + React 18 mic-button call UI, `useVoiceRecorder`, `voiceApi.js` (`5/5` vitest tests, `npm run build` OK).
   - Authentication Agent (`backend/app/repositories/customer_repository.py`, `backend/app/agents/auth_agent.py`): mobile normalization, masked DB lookup, 3-attempt lockout, post-auth resume.
-  - Complaint Agent (`backend/app/repositories/complaint_repository.py`, `backend/app/agents/complaint_agent.py`): sequence-backed `CMP-XXXX` tickets, duplicate-open prevention, voice ticket formatting (`64 passed, 2 skipped` backend tests).
+  - Complaint Agent (`backend/app/repositories/complaint_repository.py`, `backend/app/agents/complaint_agent.py`): sequence-backed `CMP-XXXX` tickets, duplicate-open prevention, voice ticket formatting.
+  - Refund Agent (`backend/app/repositories/refund_repository.py`, `backend/app/agents/refund_agent.py`): ownership-scoped status lookups & SLA-enforced escalation (`70 passed, 2 skipped` backend tests).
 - **Remaining in Current Milestone:** None.
-- **Immediate Next Action:** Begin **Milestone 11: Refund Agent**.
+- **Immediate Next Action:** Begin **Milestone 12: End-to-End Testing & Hardening**.
 
 ---
 
@@ -87,6 +88,7 @@
 - **Milestone 08 — React Frontend & Vertical Slice Verification ([08-frontend-vertical-slice.md](milestones/08-frontend-vertical-slice.md)):** Built Vite + React 18 mic-button call UI, `useVoiceRecorder`, `voiceApi.js` (`5` vitest tests, `npm run build` OK, CORS verified); live browser run pending API keys.
 - **Milestone 09 — Authentication Agent ([09-authentication-agent.md](milestones/09-authentication-agent.md)):** Implemented `CustomerRepository` and stateless `AuthAgent` with mobile normalization, log masking, 3-attempt lockout, and post-auth `pending_intent` resume (`56 passed, 2 skipped` total).
 - **Milestone 10 — Complaint Agent ([10-complaint-agent.md](milestones/10-complaint-agent.md)):** Implemented `ComplaintRepository` (`complaint_ticket_seq` `CMP-XXXX`, duplicate-open prevention) and stateless `ComplaintAgent` wired into `OrchestratorGraph` (`64 passed, 2 skipped` total).
+- **Milestone 11 — Refund Agent ([11-refund-agent.md](milestones/11-refund-agent.md)):** Implemented `RefundRepository` (SLA-gated escalation) and stateless `RefundAgent` completing all 4 sub-agents (`70 passed, 2 skipped` total).
 
 ---
 
@@ -95,7 +97,7 @@
 | Item | Type | Impact | Action Needed |
 |---|---|---|---|
 | `GROQ_API_KEY` & `ELEVENLABS_API_KEY` | External Credentials | Needed for live STT/LLM/TTS tests in M04, M05, M07 | User confirms API keys are ready in `.env` when reaching M04+ |
-| Milestones 11–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
+| Milestones 12–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
 | Live browser E2E run | Verification | M08 verified by unit tests/build only | Add `GROQ_API_KEY` + `ELEVENLABS_API_KEY` to `.env`, run backend + `npm run dev`, speak "Where is my order ORD-1002?" |
 
 ---
@@ -134,7 +136,7 @@
   ```bash
   cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
   ```
-- **4. Run test suites:** backend `64 passed, 2 skipped` (without external API keys); frontend `5 passed`:
+- **4. Run test suites:** backend `70 passed, 2 skipped` (without external API keys); frontend `5 passed`:
   ```bash
   cd backend && .venv/bin/pytest -v
   cd frontend && npm install && npm test
@@ -156,5 +158,5 @@
 
 ## J. Next Steps
 
-1. Proceed to **Milestone 11: Refund Agent**.
+1. Proceed to **Milestone 12: End-to-End Testing & Hardening**.
 2. Populate `GROQ_API_KEY` and `ELEVENLABS_API_KEY` in `.env` to run the live browser vertical-slice check.

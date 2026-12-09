@@ -16,6 +16,12 @@ from app.repositories.order_repository import (
     OrderRepository,
     normalize_order_id,
 )
+from app.repositories.refund_repository import (
+    RefundBusinessRuleError,
+    RefundNotFoundError,
+    RefundRepository,
+    normalize_refund_id,
+)
 
 __all__ = [
     "ComplaintNotFoundError",
@@ -26,9 +32,13 @@ __all__ = [
     "OrderBusinessRuleError",
     "OrderNotFoundError",
     "OrderRepository",
+    "RefundBusinessRuleError",
+    "RefundNotFoundError",
+    "RefundRepository",
     "format_ticket_for_voice",
     "normalize_issue_type",
     "normalize_mobile_number",
     "normalize_order_id",
+    "normalize_refund_id",
     "normalize_ticket_id",
 ]
