@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.health import router as health_router
+from app.api.routes.sessions import router as sessions_router
 from app.core.config import Settings, get_settings
 from app.core.logging import (
     clear_request_context,
@@ -18,7 +19,9 @@ from app.core.logging import (
     set_session_id,
 )
 from app.db.session import create_engine_and_session_factory
+from app.orchestrator import GroqIntentClassifier, OrchestratorGraph
 from app.services.redis_client import close_redis_client, create_redis_client
+from app.services.session_store import RedisSessionStore
 
 logger = logging.getLogger(__name__)
 
@@ -32,11 +35,29 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         configure_logging(app_settings.log_level)
         engine, session_factory = create_engine_and_session_factory(app_settings.database_url)
         redis_client = create_redis_client(app_settings.redis_url)
+        session_store = RedisSessionStore(
+            redis_client=redis_client,
+            ttl_seconds=app_settings.session_ttl_seconds,
+        )
+        intent_classifier = GroqIntentClassifier(
+            api_key=app_settings.groq_api_key,
+            model=app_settings.groq_llm_model,
+            base_url=app_settings.groq_api_base_url,
+            timeout_seconds=app_settings.llm_timeout_seconds,
+        )
+        orchestrator = OrchestratorGraph(
+            session_store=session_store,
+            classifier=intent_classifier,
+            settings=app_settings,
+        )
 
         fastapi_app.state.settings = app_settings
         fastapi_app.state.db_engine = engine
         fastapi_app.state.db_session_factory = session_factory
         fastapi_app.state.redis_client = redis_client
+        fastapi_app.state.session_store = session_store
+        fastapi_app.state.intent_classifier = intent_classifier
+        fastapi_app.state.orchestrator = orchestrator
 
         logger.info(
             "FastAPI application started",
@@ -81,6 +102,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             clear_request_context()
 
     fastapi_app.include_router(health_router)
+    fastapi_app.include_router(sessions_router, prefix=app_settings.api_v1_prefix)
     return fastapi_app
 
 

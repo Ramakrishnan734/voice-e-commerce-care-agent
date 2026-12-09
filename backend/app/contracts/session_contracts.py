@@ -39,6 +39,7 @@ class SessionContextState(BaseModel):
     pending_intent: Optional[str] = None
     pending_sub_action: Optional[str] = None
     pending_user_utterance: Optional[str] = None
+    pending_entities: Optional[dict[str, Any]] = None
     clarification_count: int = 0
 
 
@@ -54,6 +55,12 @@ class SessionState(BaseModel):
     context: SessionContextState = Field(default_factory=SessionContextState)
     last_agent_result: Optional[dict[str, Any]] = None
     conversation_history: list[ConversationTurn] = Field(default_factory=list)
+
+    def record_order_id(self, order_id: str) -> None:
+        """Record an order ID as active and append it to mentioned_order_ids."""
+        self.context.last_order_id = order_id
+        if order_id not in self.context.mentioned_order_ids:
+            self.context.mentioned_order_ids.append(order_id)
 
     def append_turn(self, user_text: str, assistant_text: str, max_messages: int = 10) -> None:
         """Append one user+assistant exchange and keep only the latest `max_messages`."""
