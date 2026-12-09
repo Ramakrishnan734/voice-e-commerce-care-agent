@@ -17,7 +17,7 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **In Progress — Milestone 06 Complete; Ready for Milestone 07 (ElevenLabs TTS & Voice Endpoint)**
+- **Current Overall Status:** **In Progress — Milestone 07 Complete (Backend Vertical Slice Done); Ready for Milestone 08 (React Frontend)**
 - **Last Updated:** `2026-12-09`
 
 ---
@@ -25,12 +25,12 @@
 ## B. Overall Progress
 
 - **Total Applicable Milestones:** `14`
-- **Completed:** `6`
+- **Completed:** `7`
 - **In Progress:** `0`
 - **Partially Completed:** `0` *(tracked separately; not counted as Completed)*
 - **Blocked:** `0`
-- **Pending:** `8`
-- **Progress Percentage:** `(6 / 14) × 100 = 42.86%`
+- **Pending:** `7`
+- **Progress Percentage:** `(7 / 14) × 100 = 50.00%`
 - **Calculation Method:** `(Number of Completed milestones / Total applicable milestones) × 100`
 
 ---
@@ -45,7 +45,7 @@
 | 04 | Input Audio Pipeline (Whisper STT) | Completed | [04-input-audio-pipeline.md](milestones/04-input-audio-pipeline.md) | `AudioValidator`, `STTService` ABC, `GroqWhisperSTTService`, quality gates, and `10/10` mocked STT unit tests passing (`1` live test skipped pending `GROQ_API_KEY`) |
 | 05 | LangGraph Orchestrator, Redis Session & Routing | Completed | [05-orchestrator-and-routing.md](milestones/05-orchestrator-and-routing.md) | `RedisSessionStore`, `POST/DELETE /api/v1/sessions`, pure-LLM `GroqIntentClassifier`, compiled `OrchestratorGraph`, and `11/11` M05 tests passing (`28 passed, 1 skipped` total) |
 | 06 | Order Agent (Vertical Slice Core) | Completed | [06-order-agent.md](milestones/06-order-agent.md) | `OrderRepository` + stateless `OrderAgent` wired into `OrchestratorGraph`, atomic cancel+refund & return rules verified, `10/10` M06 tests passing (`38 passed, 1 skipped` total) |
-| 07 | Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint | Pending | [07-output-tts-pipeline.md](milestones/07-output-tts-pipeline.md) | Not started |
+| 07 | Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint | Completed | [07-output-tts-pipeline.md](milestones/07-output-tts-pipeline.md) | `ElevenLabsTTSService` with graceful fallback, `POST /api/v1/sessions/{id}/voice` (`VoiceTurnResponse`), and `9/9` M07 tests passing (`47 passed, 2 skipped` total) |
 | 08 | React Frontend & Vertical Slice Verification | Pending | [08-frontend-vertical-slice.md](milestones/08-frontend-vertical-slice.md) | Not started |
 | 09 | Authentication Agent | Pending | [09-authentication-agent.md](milestones/09-authentication-agent.md) | Not started |
 | 10 | Complaint Agent | Pending | [10-complaint-agent.md](milestones/10-complaint-agent.md) | Not started |
@@ -59,16 +59,17 @@
 ## D. Current Development Position
 
 - **Current Phase:** Phase 4 — Foundation & Vertical Slice Implementation
-- **Current Milestone:** `06 — Order Agent (Vertical Slice Core)` (Completed)
+- **Current Milestone:** `07 — Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint` (Completed)
 - **Already Implemented:**
   - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main`, `.gitignore`, and `origin` remote configured (`main` pushed).
-  - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–06 records).
+  - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–07 records).
   - Backend scaffolding (`backend/`): Python 3.12 venv, `Settings`, structured JSON logging with PII masking, Pydantic v2 contracts, PostgreSQL 4-table schema + idempotent seeder, async Redis client, `GET /health`.
   - Input Audio Pipeline (`backend/app/services/stt/`): `AudioValidator`, `STTService` ABC, `GroqWhisperSTTService` (`whisper-large-v3-turbo`), silence/confidence/hallucination filtering.
   - Orchestrator & Session (`backend/app/orchestrator/`, `backend/app/services/session_store.py`, `backend/app/api/routes/sessions.py`): single-writer `RedisSessionStore`, `POST/DELETE /api/v1/sessions`, pure-LLM `GroqIntentClassifier` with JSON repair, compiled LangGraph `OrchestratorGraph`.
-  - Order Vertical Slice Core (`backend/app/repositories/order_repository.py`, `backend/app/agents/order_agent.py`): transactional `OrderRepository` + stateless `OrderAgent` wired into `OrchestratorGraph`, verified with `38/38` active pytest tests passing (`1` live STT test skipped pending `GROQ_API_KEY`).
+  - Order Vertical Slice Core (`backend/app/repositories/order_repository.py`, `backend/app/agents/order_agent.py`): transactional `OrderRepository` + stateless `OrderAgent` wired into `OrchestratorGraph`.
+  - Output TTS & Voice Endpoint (`backend/app/services/tts/`, `backend/app/api/routes/voice.py`): `ElevenLabsTTSService` (`eleven_flash_v2_5`) with graceful fallback + `POST /api/v1/sessions/{id}/voice` returning `VoiceTurnResponse`, verified with `47/47` active pytest tests passing (`2` live API smoke tests skipped pending `GROQ_API_KEY` / `ELEVENLABS_API_KEY`).
 - **Remaining in Current Milestone:** None.
-- **Immediate Next Action:** Begin **Milestone 07: Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint**.
+- **Immediate Next Action:** Begin **Milestone 08: React Frontend & Vertical Slice Verification**.
 
 ---
 
@@ -80,6 +81,7 @@
 - **Milestone 04 — Input Audio Pipeline (Whisper STT) ([04-input-audio-pipeline.md](milestones/04-input-audio-pipeline.md)):** Implemented `AudioValidator`, swappable `STTService` ABC, `GroqWhisperSTTService` (`whisper-large-v3-turbo`), post-STT silence/confidence/hallucination filtering, and `10/10` unit tests (`17 passed, 1 skipped` total).
 - **Milestone 05 — LangGraph Orchestrator, Redis Session & Routing ([05-orchestrator-and-routing.md](milestones/05-orchestrator-and-routing.md)):** Implemented `RedisSessionStore` (1800s sliding TTL), `POST/DELETE /api/v1/sessions`, pure-LLM `GroqIntentClassifier` with 1-retry JSON repair, compiled LangGraph `OrchestratorGraph` with auth gate & post-auth resume, and `11/11` new tests (`28 passed, 1 skipped` total).
 - **Milestone 06 — Order Agent (Vertical Slice Core) ([06-order-agent.md](milestones/06-order-agent.md)):** Implemented transactional `OrderRepository` and stateless `OrderAgent` (`track`, `list`, `cancel`, `return`) wired into `OrchestratorGraph`, verified atomic cancel+refund, return-window rules, and multi-turn `"Cancel it"` (`38 passed, 1 skipped` total).
+- **Milestone 07 — Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint ([07-output-tts-pipeline.md](milestones/07-output-tts-pipeline.md)):** Implemented `ElevenLabsTTSService` (`eleven_flash_v2_5`) with graceful text fallback, `VoiceTurnResponse`, and `POST /api/v1/sessions/{id}/voice` completing the backend vertical slice (`47 passed, 2 skipped` total).
 
 ---
 
@@ -88,7 +90,7 @@
 | Item | Type | Impact | Action Needed |
 |---|---|---|---|
 | `GROQ_API_KEY` & `ELEVENLABS_API_KEY` | External Credentials | Needed for live STT/LLM/TTS tests in M04, M05, M07 | User confirms API keys are ready in `.env` when reaching M04+ |
-| Milestones 07–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
+| Milestones 08–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
 
 ---
 
@@ -126,7 +128,7 @@
   ```bash
   cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
   ```
-- **4. Run test suite (`38 passed, 1 skipped` without `GROQ_API_KEY`):**
+- **4. Run test suite (`47 passed, 2 skipped` without external API keys):**
   ```bash
   cd backend && .venv/bin/pytest -v
   ```
@@ -140,5 +142,5 @@
 
 ## J. Next Steps
 
-1. Proceed to **Milestone 07: Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint**.
+1. Proceed to **Milestone 08: React Frontend & Vertical Slice Verification**.
 2. Populate `GROQ_API_KEY` and `ELEVENLABS_API_KEY` in `.env` whenever ready for live API verification.

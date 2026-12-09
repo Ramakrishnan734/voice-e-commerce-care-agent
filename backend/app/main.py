@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.agents import OrderAgent
 from app.api.routes.health import router as health_router
 from app.api.routes.sessions import router as sessions_router
+from app.api.routes.voice import router as voice_router
 from app.core.config import Settings, get_settings
 from app.core.logging import (
     clear_request_context,
@@ -24,6 +25,8 @@ from app.orchestrator import GroqIntentClassifier, OrchestratorGraph
 from app.repositories import OrderRepository
 from app.services.redis_client import close_redis_client, create_redis_client
 from app.services.session_store import RedisSessionStore
+from app.services.stt import create_stt_service
+from app.services.tts import create_tts_service
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             settings=app_settings,
             agents={"order": order_agent},
         )
+        stt_service = create_stt_service(app_settings)
+        tts_service = create_tts_service(app_settings)
 
         fastapi_app.state.settings = app_settings
         fastapi_app.state.db_engine = engine
@@ -64,6 +69,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fastapi_app.state.intent_classifier = intent_classifier
         fastapi_app.state.order_repository = order_repository
         fastapi_app.state.orchestrator = orchestrator
+        fastapi_app.state.stt_service = stt_service
+        fastapi_app.state.tts_service = tts_service
 
         logger.info(
             "FastAPI application started",
@@ -109,6 +116,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     fastapi_app.include_router(health_router)
     fastapi_app.include_router(sessions_router, prefix=app_settings.api_v1_prefix)
+    fastapi_app.include_router(voice_router, prefix=app_settings.api_v1_prefix)
     return fastapi_app
 
 

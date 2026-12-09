@@ -70,6 +70,7 @@ class Settings(BaseSettings):
 
     # Text-to-Speech
     elevenlabs_api_key: Optional[str] = None
+    elevenlabs_base_url: str = "https://api.elevenlabs.io/v1"
     elevenlabs_voice_id: str = "21m00Tcm4TlvDq8ikWAM"
     elevenlabs_model_id: str = "eleven_flash_v2_5"
     tts_timeout_seconds: float = 5.0
