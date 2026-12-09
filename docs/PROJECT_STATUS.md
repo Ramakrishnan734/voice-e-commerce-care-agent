@@ -39,7 +39,7 @@
 
 | Milestone No. | Milestone | Status | Milestone Documentation | Completion Evidence |
 |---|---|---|---|---|
-| 01 | Project Analysis | Completed | [01-project-analysis.md](milestones/01-project-analysis.md) | `docs/01-project-analysis.md` complete (all 12 sections); repo & Git `main` initialized; commit pending recording |
+| 01 | Project Analysis | Completed | [01-project-analysis.md](milestones/01-project-analysis.md) | `docs/01-project-analysis.md` complete (all 12 sections); repo & Git `main` initialized; committed (`f724b64`), not pushed (no remote) |
 | 02 | Architecture Validation & Roadmap | Partially Completed | [02-architecture-validation.md](milestones/02-architecture-validation.md) | Gaps 1–9, DB schema, contracts, and 14-milestone roadmap drafted; awaiting user approval on flagged decisions |
 | 03 | Project Scaffolding & Infrastructure | Pending | [03-project-scaffolding.md](milestones/03-project-scaffolding.md) | Not started |
 | 04 | Input Audio Pipeline (Whisper STT) | Pending | [04-input-audio-pipeline.md](milestones/04-input-audio-pipeline.md) | Not started |
