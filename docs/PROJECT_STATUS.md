@@ -17,7 +17,7 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **In Progress — Milestone 03 Complete; Ready for Milestone 04 (Whisper STT)**
+- **Current Overall Status:** **In Progress — Milestone 04 Complete; Ready for Milestone 05 (LangGraph Orchestrator & Redis Session)**
 - **Last Updated:** `2026-12-09`
 
 ---
@@ -25,12 +25,12 @@
 ## B. Overall Progress
 
 - **Total Applicable Milestones:** `14`
-- **Completed:** `3`
+- **Completed:** `4`
 - **In Progress:** `0`
 - **Partially Completed:** `0` *(tracked separately; not counted as Completed)*
 - **Blocked:** `0`
-- **Pending:** `11`
-- **Progress Percentage:** `(3 / 14) × 100 = 21.43%`
+- **Pending:** `10`
+- **Progress Percentage:** `(4 / 14) × 100 = 28.57%`
 - **Calculation Method:** `(Number of Completed milestones / Total applicable milestones) × 100`
 
 ---
@@ -42,7 +42,7 @@
 | 01 | Project Analysis | Completed | [01-project-analysis.md](milestones/01-project-analysis.md) | `docs/01-project-analysis.md` complete (all 12 sections); repo & Git `main` initialized; committed (`f724b64`), not pushed (no remote) |
 | 02 | Architecture Validation & Roadmap | Completed | [02-architecture-validation.md](milestones/02-architecture-validation.md) | Gaps 1–9, DB schema, contracts, and 14-milestone roadmap approved by user; remote `origin` configured and `main` pushed |
 | 03 | Project Scaffolding & Infrastructure | Completed | [03-project-scaffolding.md](milestones/03-project-scaffolding.md) | Python 3.12 FastAPI app, JSON logging, Pydantic contracts, Postgres schema/seed, Redis client, `/health` (`200`), and `7/7` pytest tests passing |
-| 04 | Input Audio Pipeline (Whisper STT) | Pending | [04-input-audio-pipeline.md](milestones/04-input-audio-pipeline.md) | Not started |
+| 04 | Input Audio Pipeline (Whisper STT) | Completed | [04-input-audio-pipeline.md](milestones/04-input-audio-pipeline.md) | `AudioValidator`, `STTService` ABC, `GroqWhisperSTTService`, quality gates, and `10/10` mocked STT unit tests passing (`1` live test skipped pending `GROQ_API_KEY`) |
 | 05 | LangGraph Orchestrator, Redis Session & Routing | Pending | [05-orchestrator-and-routing.md](milestones/05-orchestrator-and-routing.md) | Not started |
 | 06 | Order Agent (Vertical Slice Core) | Pending | [06-order-agent.md](milestones/06-order-agent.md) | Not started |
 | 07 | Output Audio Pipeline (ElevenLabs TTS) & Voice Endpoint | Pending | [07-output-tts-pipeline.md](milestones/07-output-tts-pipeline.md) | Not started |
@@ -59,13 +59,14 @@
 ## D. Current Development Position
 
 - **Current Phase:** Phase 4 — Foundation & Vertical Slice Implementation
-- **Current Milestone:** `03 — Project Scaffolding & Infrastructure` (Completed)
+- **Current Milestone:** `04 — Input Audio Pipeline (Whisper STT)` (Completed)
 - **Already Implemented:**
   - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main`, `.gitignore`, and `origin` remote configured (`main` pushed).
-  - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–03 records).
-  - Backend scaffolding (`backend/`): Python 3.12 venv, `Settings`, structured JSON logging with PII masking, Pydantic v2 `AgentInput`/`AgentOutput`/`SessionState` contracts, PostgreSQL 4-table schema + idempotent seeder, async Redis client, `GET /health`, and `7/7` passing pytest tests.
+  - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–04 records).
+  - Backend scaffolding (`backend/`): Python 3.12 venv, `Settings`, structured JSON logging with PII masking, Pydantic v2 `AgentInput`/`AgentOutput`/`SessionState` contracts, PostgreSQL 4-table schema + idempotent seeder, async Redis client, `GET /health`.
+  - Input Audio Pipeline (`backend/app/services/stt/`): `AudioValidator`, `STTService` ABC, `GroqWhisperSTTService` (`whisper-large-v3-turbo`), silence/confidence/hallucination filtering, and `17/17` active pytest tests passing (`1` live STT test skipped pending `GROQ_API_KEY`).
 - **Remaining in Current Milestone:** None.
-- **Immediate Next Action:** Begin **Milestone 04: Input Audio Pipeline (Whisper STT)**.
+- **Immediate Next Action:** Begin **Milestone 05: LangGraph Orchestrator, Redis Session & Routing**.
 
 ---
 
@@ -74,6 +75,7 @@
 - **Milestone 01 — Project Analysis ([01-project-analysis.md](milestones/01-project-analysis.md)):** Verified local dev toolchain, initialized Git repository on `main`, created `.gitignore`, archived the supplied system design, and completed the 12-section Phase 1 technical analysis.
 - **Milestone 02 — Architecture Validation & Roadmap ([02-architecture-validation.md](milestones/02-architecture-validation.md)):** Resolved Gaps 1–9, finalized DB schema, contracts, LangGraph topology, and 14-milestone roadmap; obtained user approval on Groq Whisper STT, read-only `order.track` auth policy, and `VoiceTurnResponse` envelope; configured GitHub `origin` remote.
 - **Milestone 03 — Project Scaffolding & Infrastructure ([03-project-scaffolding.md](milestones/03-project-scaffolding.md)):** Scaffolded FastAPI backend on Python 3.12, implemented config/JSON logging/contracts, PostgreSQL 4-table schema + idempotent seed (`3` customers, `6` orders, `1` complaint, `2` refunds), Redis client, Docker Compose dev stack, `/health` endpoint, and verified `7/7` pytest tests.
+- **Milestone 04 — Input Audio Pipeline (Whisper STT) ([04-input-audio-pipeline.md](milestones/04-input-audio-pipeline.md)):** Implemented `AudioValidator`, swappable `STTService` ABC, `GroqWhisperSTTService` (`whisper-large-v3-turbo`), post-STT silence/confidence/hallucination filtering, and `10/10` unit tests (`17 passed, 1 skipped` total).
 
 ---
 
@@ -82,7 +84,7 @@
 | Item | Type | Impact | Action Needed |
 |---|---|---|---|
 | `GROQ_API_KEY` & `ELEVENLABS_API_KEY` | External Credentials | Needed for live STT/LLM/TTS tests in M04, M05, M07 | User confirms API keys are ready in `.env` when reaching M04+ |
-| Milestones 04–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
+| Milestones 05–14 | Pending Work | Full application implementation & deployment | Execute sequentially |
 
 ---
 
@@ -120,7 +122,7 @@
   ```bash
   cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
   ```
-- **4. Run test suite (`7/7` passing):**
+- **4. Run test suite (`17 passed, 1 skipped` without `GROQ_API_KEY`):**
   ```bash
   cd backend && .venv/bin/pytest -v
   ```
@@ -134,5 +136,5 @@
 
 ## J. Next Steps
 
-1. Confirm whether `GROQ_API_KEY` is ready in `.env` for live Whisper STT verification.
-2. Proceed to **Milestone 04: Input Audio Pipeline (Whisper STT)**.
+1. Proceed to **Milestone 05: LangGraph Orchestrator, Redis Session & Routing**.
+2. Populate `GROQ_API_KEY` (and `ELEVENLABS_API_KEY` for M07) in `.env` whenever ready for live API verification.

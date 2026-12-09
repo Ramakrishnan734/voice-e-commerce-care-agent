@@ -53,10 +53,15 @@ class Settings(BaseSettings):
     # Speech-to-Text
     stt_provider: str = "groq"
     groq_api_key: Optional[str] = None
+    groq_api_base_url: str = "https://api.groq.com/openai/v1"
     groq_whisper_model: str = "whisper-large-v3-turbo"
+    stt_language: str = "en"
     stt_timeout_seconds: float = 4.0
     stt_max_audio_bytes: int = 10 * 1024 * 1024
     stt_min_audio_bytes: int = 1024
+    stt_no_speech_prob_threshold: float = 0.80
+    stt_avg_logprob_threshold: float = -1.5
+    stt_hallucination_no_speech_threshold: float = 0.55
 
     # LLM Orchestrator
     groq_llm_model: str = "llama-3.3-70b-versatile"
