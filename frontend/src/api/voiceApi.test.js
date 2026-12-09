@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { endSession, sendVoiceTurn, startSession } from "./voiceApi.js";
+import { endSession, resolveApiV1, sendVoiceTurn, startSession } from "./voiceApi.js";
 import { pickSupportedMimeType } from "../hooks/useVoiceRecorder.js";
 
 const jsonResponse = (body, status = 200) => ({
@@ -38,6 +38,12 @@ describe("voiceApi", () => {
   it("endSession tolerates 404", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ detail: "Session not found" }, 404));
     await expect(endSession("x", fetchMock)).resolves.toBe(true);
+  });
+
+  it("resolveApiV1 supports empty string same-origin proxy and default localhost", () => {
+    expect(resolveApiV1("")).toBe("/api/v1");
+    expect(resolveApiV1(undefined)).toBe("http://127.0.0.1:8000/api/v1");
+    expect(resolveApiV1("https://care.example.com/")).toBe("https://care.example.com/api/v1");
   });
 });
 

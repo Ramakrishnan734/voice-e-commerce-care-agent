@@ -23,6 +23,19 @@ logger = logging.getLogger(__name__)
 _DOMAIN_INTENTS = frozenset({"order", "complaint", "refund"})
 
 
+def _default_sub_action(intent: str, entities: ExtractedEntities) -> str:
+    """Return a sensible default sub_action when the LLM leaves it unset."""
+    if intent == "order":
+        return "track"
+    if intent == "complaint":
+        return "ticket_status" if entities.ticket_id else "raise_ticket"
+    if intent == "refund":
+        return "check_status"
+    if intent == "auth":
+        return "verify_mobile"
+    return "track"
+
+
 def should_require_auth(
     classification: IntentClassification,
     session_state: SessionState,
@@ -198,7 +211,9 @@ class OrchestratorNodes:
             }
 
         session_state.context.pending_intent = classification.intent
-        session_state.context.pending_sub_action = classification.sub_action or "track"
+        session_state.context.pending_sub_action = classification.sub_action or _default_sub_action(
+            classification.intent, classification.entities
+        )
         session_state.context.pending_user_utterance = state["user_transcript"]
         session_state.context.pending_entities = classification.entities.model_dump(
             exclude_none=True
@@ -237,7 +252,27 @@ class OrchestratorNodes:
         )
 
         started = time.perf_counter()
-        output = await self._agents["auth"].execute(agent_input)
+        try:
+            output = await self._agents["auth"].execute(agent_input)
+        except Exception as exc:
+            logger.exception(
+                "Auth sub-agent raised an unexpected exception",
+                extra={"event": "agent.error", "data": {"agent": "auth_agent", "error": str(exc)}},
+            )
+            output = AgentOutput(
+                agent_name="auth_agent",
+                action_performed=sub_action,
+                status="error",
+                customer_response=(
+                    "I ran into a temporary issue while verifying your account. "
+                    "Please try again in a moment."
+                ),
+                error=AgentError(
+                    code="agent_internal_error",
+                    message="Unexpected authentication agent failure.",
+                    retryable=True,
+                ),
+            )
         agent_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         latencies = dict(state.get("stage_latencies") or {})
@@ -309,21 +344,21 @@ class OrchestratorNodes:
         resumed = bool(state.get("resumed_from_auth"))
 
         if resumed:
-            sub_action = session_state.context.pending_sub_action or "track"
-            transcript = session_state.context.pending_user_utterance or state["user_transcript"]
             entities = ExtractedEntities.model_validate(
                 session_state.context.pending_entities or {}
             )
+            sub_action = session_state.context.pending_sub_action or _default_sub_action(
+                domain, entities
+            )
+            transcript = session_state.context.pending_user_utterance or state["user_transcript"]
             session_state.context.pending_intent = None
             session_state.context.pending_sub_action = None
             session_state.context.pending_user_utterance = None
             session_state.context.pending_entities = None
         else:
-            sub_action = classification.sub_action or (
-                "track" if domain == "order" else "check_status"
-            )
-            transcript = state["user_transcript"]
             entities = classification.entities
+            sub_action = classification.sub_action or _default_sub_action(domain, entities)
+            transcript = state["user_transcript"]
 
         agent_input = AgentInput(
             session_id=session_state.session_id,
@@ -337,7 +372,30 @@ class OrchestratorNodes:
         )
 
         started = time.perf_counter()
-        output = await self._agents[domain].execute(agent_input)
+        try:
+            output = await self._agents[domain].execute(agent_input)
+        except Exception as exc:
+            logger.exception(
+                "Domain sub-agent raised an unexpected exception",
+                extra={
+                    "event": "agent.error",
+                    "data": {"agent": f"{domain}_agent", "action": sub_action, "error": str(exc)},
+                },
+            )
+            output = AgentOutput(
+                agent_name=f"{domain}_agent",
+                action_performed=sub_action,
+                status="error",
+                customer_response=(
+                    "I ran into a temporary issue while checking your details. "
+                    "Please try again in a moment."
+                ),
+                error=AgentError(
+                    code="agent_internal_error",
+                    message=f"Unexpected {domain} agent failure.",
+                    retryable=True,
+                ),
+            )
         agent_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         latencies = dict(state.get("stage_latencies") or {})

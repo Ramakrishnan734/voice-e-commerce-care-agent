@@ -1,5 +1,9 @@
-const API_BASE = (import.meta.env?.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
-const API_V1 = `${API_BASE}/api/v1`;
+export function resolveApiV1(baseUrl = import.meta.env?.VITE_API_BASE_URL) {
+  const normalized = (baseUrl ?? "http://127.0.0.1:8000").replace(/\/$/, "");
+  return `${normalized}/api/v1`;
+}
+
+const API_V1 = resolveApiV1();
 
 async function parseError(response) {
   let detail = `Request failed (${response.status})`;
