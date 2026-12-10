@@ -20,8 +20,21 @@ from app.db.seed import seed_database
 from app.db.session import create_engine_and_session_factory
 from app.orchestrator import IntentClassification, IntentClassifier, OrchestratorGraph
 from app.repositories import CustomerRepository, RefundRepository
+from app.services.otp import MockOTPDeliveryService
 from app.services.redis_client import close_redis_client, create_redis_client
 from app.services.session_store import RedisSessionStore
+
+
+def _otp_auth(customer_id: int) -> AuthContext:
+    now = datetime.now(timezone.utc)
+    return AuthContext(
+        is_authenticated=True,
+        auth_stage="verified",
+        auth_method="otp_verified",
+        customer_id=customer_id,
+        authenticated_at=now,
+        auth_expires_at=now + timedelta(minutes=15),
+    )
 
 
 class _StubClassifier(IntentClassifier):
@@ -98,7 +111,7 @@ async def _delete_temp_refunds(session_factory, refund_ids: list[str]) -> None:
 async def test_refund_agent_check_status_by_refund_id_order_id_and_ownership(db_env) -> None:
     session_factory, customer_ids = db_env
     agent = RefundAgent(RefundRepository(session_factory))
-    priya_auth = AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-102"])
+    priya_auth = _otp_auth(customer_ids["CUST-102"])
 
     by_ref = await agent.execute(
         AgentInput(
@@ -139,7 +152,7 @@ async def test_refund_agent_check_status_by_refund_id_order_id_and_ownership(db_
             intent="refund",
             sub_action="check_status",
             extracted_entities=ExtractedEntities(refund_id="REF-5001"),
-            auth_context=AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-101"]),
+            auth_context=_otp_auth(customer_ids["CUST-101"]),
         )
     )
     assert wrong_owner.status == "not_found"
@@ -167,7 +180,7 @@ async def test_refund_agent_escalates_delayed_and_failed_refunds(db_env) -> None
         expected_offset_days=2,
     )
     agent = RefundAgent(RefundRepository(session_factory))
-    priya_auth = AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-102"])
+    priya_auth = _otp_auth(customer_ids["CUST-102"])
 
     try:
         r1 = await agent.execute(
@@ -222,7 +235,7 @@ async def test_refund_agent_rejects_completed_within_sla_and_already_escalated(d
         expected_offset_days=4,
     )
     agent = RefundAgent(RefundRepository(session_factory))
-    priya_auth = AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-102"])
+    priya_auth = _otp_auth(customer_ids["CUST-102"])
 
     try:
         completed = await agent.execute(
@@ -316,7 +329,7 @@ async def test_refund_agent_requires_auth_and_missing_reference(db_env) -> None:
             user_transcript="Escalate my refund",
             intent="refund",
             sub_action="escalate",
-            auth_context=AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-102"]),
+            auth_context=_otp_auth(customer_ids["CUST-102"]),
         )
     )
     assert missing_ref.status == "needs_input"
@@ -362,14 +375,22 @@ async def test_orchestrator_multiturn_auth_refund_status_then_escalate_it(
             ),
         ]
     )
+    otp_delivery = MockOTPDeliveryService()
+    secret = f"test-ref-secret-{uuid4().hex}-padding"
+    settings = Settings(otp_secret_key=secret)
     graph = OrchestratorGraph(
         session_store=redis_store,
         classifier=classifier,
-        settings=Settings(),
+        settings=settings,
         agents={
-            "auth": AuthAgent(CustomerRepository(session_factory)),
+            "auth": AuthAgent(
+                CustomerRepository(session_factory),
+                otp_delivery=otp_delivery,
+                otp_secret_key=secret,
+            ),
             "refund": RefundAgent(RefundRepository(session_factory)),
         },
+        otp_delivery=otp_delivery,
     )
 
     try:
@@ -377,10 +398,15 @@ async def test_orchestrator_multiturn_auth_refund_status_then_escalate_it(
         assert t1.status == "requires_auth"
 
         t2 = await graph.run_turn(sid, "My number is 9123456789")
-        assert t2.status == "success"
-        assert t2.intent == "refund"
-        assert t2.agent_name == "refund_agent"
-        assert "REF-T904" in t2.response_text
+        assert t2.status == "otp_required"
+        code = otp_delivery.get_dev_otp(sid)
+        assert code is not None
+
+        t2_verify = await graph.verify_otp_for_session(sid, code)
+        assert t2_verify.status == "success"
+        assert t2_verify.intent == "refund"
+        assert t2_verify.agent_name == "refund_agent"
+        assert "REF-T904" in t2_verify.response_text
 
         t3 = await graph.run_turn(sid, "Please escalate it")
         assert t3.status == "success"

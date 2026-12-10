@@ -58,6 +58,19 @@ def _order_summary_dict(order: Order) -> dict:
     }
 
 
+def _order_public_summary_dict(order: Order) -> dict:
+    """Restricted order summary for unauthenticated tracking (omits sensitive fields)."""
+    return {
+        "order_id": order.order_id,
+        "item_name": order.item_name,
+        "status": order.status,
+        "estimated_delivery": order.estimated_delivery.isoformat()
+        if order.estimated_delivery
+        else None,
+        "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None,
+    }
+
+
 class OrderAgent(BaseSubAgent):
     """Canonical stateless sub-agent backed by `OrderRepository`."""
 
@@ -97,7 +110,7 @@ class OrderAgent(BaseSubAgent):
 
     async def _handle_track(self, request: AgentInput) -> AgentOutput:
         order_id = self._resolve_order_id(request)
-        is_auth = request.auth_context.is_authenticated
+        is_auth = request.auth_context.is_otp_verified()
         customer_id = request.auth_context.customer_id
 
         if order_id is not None:
@@ -126,6 +139,7 @@ class OrderAgent(BaseSubAgent):
             else:
                 timing = ""
 
+            summary = _order_summary_dict(order) if is_auth else _order_public_summary_dict(order)
             return AgentOutput(
                 agent_name=self.agent_name,
                 action_performed="track",
@@ -133,7 +147,7 @@ class OrderAgent(BaseSubAgent):
                 customer_response=(
                     f"Order {order.order_id} for {order.item_name} is currently {status_phrase}.{timing}"
                 ),
-                structured_data=_order_summary_dict(order),
+                structured_data=summary,
                 context_updates=ContextUpdates(last_order_id=order.order_id),
             )
 
@@ -143,8 +157,8 @@ class OrderAgent(BaseSubAgent):
                 action_performed="track",
                 status="requires_auth",
                 customer_response=(
-                    "Please share your registered mobile number or your specific order ID "
-                    "so I can check your order status."
+                    "Please verify your account with your registered mobile number or provide "
+                    "your specific order ID so I can check your order status."
                 ),
             )
 
@@ -170,13 +184,14 @@ class OrderAgent(BaseSubAgent):
         )
 
     async def _handle_list(self, request: AgentInput) -> AgentOutput:
-        if not request.auth_context.is_authenticated or request.auth_context.customer_id is None:
+        if not request.auth_context.is_otp_verified() or request.auth_context.customer_id is None:
             return AgentOutput(
                 agent_name=self.agent_name,
                 action_performed="list",
                 status="requires_auth",
                 customer_response=(
-                    "Please share your registered 10-digit mobile number so I can list your orders."
+                    "Please verify your account using your registered 10-digit mobile number "
+                    "and verification code so I can list your orders."
                 ),
             )
 
@@ -204,13 +219,14 @@ class OrderAgent(BaseSubAgent):
         )
 
     async def _handle_cancel(self, request: AgentInput) -> AgentOutput:
-        if not request.auth_context.is_authenticated or request.auth_context.customer_id is None:
+        if not request.auth_context.is_otp_verified() or request.auth_context.customer_id is None:
             return AgentOutput(
                 agent_name=self.agent_name,
                 action_performed="cancel",
                 status="requires_auth",
                 customer_response=(
-                    "Please share your registered 10-digit mobile number before I cancel an order."
+                    "Please verify your account using your registered mobile number and "
+                    "verification code before I cancel an order."
                 ),
             )
 
@@ -276,13 +292,14 @@ class OrderAgent(BaseSubAgent):
         )
 
     async def _handle_return(self, request: AgentInput) -> AgentOutput:
-        if not request.auth_context.is_authenticated or request.auth_context.customer_id is None:
+        if not request.auth_context.is_otp_verified() or request.auth_context.customer_id is None:
             return AgentOutput(
                 agent_name=self.agent_name,
                 action_performed="return",
                 status="requires_auth",
                 customer_response=(
-                    "Please share your registered 10-digit mobile number before I start a return."
+                    "Please verify your account using your registered mobile number and "
+                    "verification code before I start a return."
                 ),
             )
 

@@ -1,10 +1,11 @@
-"""Comprehensive 9-scenario E2E suite exercising all 4 real agents over REST + Postgres + Redis."""
+"""Comprehensive 9-scenario E2E suite exercising all 4 real agents over REST + OTP + Postgres + Redis."""
 
 import base64
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -12,10 +13,12 @@ import pytest_asyncio
 from sqlalchemy import delete, select
 
 from app.agents import AuthAgent, ComplaintAgent, OrderAgent, RefundAgent
+from app.agents.auth_agent import ANTI_ENUMERATION_OTP_PROMPT
 from app.contracts.agent_contracts import AgentInput, AgentOutput, BaseSubAgent, ExtractedEntities
 from app.contracts.session_contracts import SessionState
 from app.contracts.stt_contracts import STTProviderError, STTResult
 from app.contracts.voice_contracts import TTSResult
+from app.core.config import Settings
 from app.db.models import Complaint, Customer, Order, Refund
 from app.db.seed import seed_database
 from app.main import create_app
@@ -93,8 +96,20 @@ class _BrokenAgent(BaseSubAgent):
 
 def _wire_orchestrator(app, classifier: IntentClassifier, agents_override: Optional[dict] = None) -> None:
     sf = app.state.db_session_factory
+    cfg = app.state.settings
+    otp_delivery = app.state.otp_delivery_service
     agents = {
-        "auth": AuthAgent(CustomerRepository(sf), max_failed_attempts=app.state.settings.auth_max_failed_attempts),
+        "auth": AuthAgent(
+            CustomerRepository(sf),
+            otp_delivery=otp_delivery,
+            otp_secret_key=cfg.effective_otp_secret_key(),
+            otp_length=cfg.otp_length,
+            otp_ttl_seconds=cfg.otp_ttl_seconds,
+            max_failed_attempts=cfg.otp_max_verify_attempts,
+            otp_resend_cooldown_seconds=cfg.otp_resend_cooldown_seconds,
+            otp_max_resends=cfg.otp_max_resends,
+            session_auth_ttl_seconds=cfg.session_auth_ttl_seconds,
+        ),
         "order": OrderAgent(OrderRepository(sf)),
         "complaint": ComplaintAgent(ComplaintRepository(sf)),
         "refund": RefundAgent(RefundRepository(sf)),
@@ -104,8 +119,9 @@ def _wire_orchestrator(app, classifier: IntentClassifier, agents_override: Optio
     app.state.orchestrator = OrchestratorGraph(
         session_store=app.state.session_store,
         classifier=classifier,
-        settings=app.state.settings,
+        settings=cfg,
         agents=agents,
+        otp_delivery=otp_delivery,
     )
 
 
@@ -116,10 +132,29 @@ async def _voice_post(client: httpx.AsyncClient, session_id: str) -> httpx.Respo
     )
 
 
+async def _complete_typed_otp(client: httpx.AsyncClient, session_id: str) -> dict:
+    dev_resp = await client.get(f"/api/v1/dev/otp/{session_id}")
+    assert dev_resp.status_code == 200
+    code = dev_resp.json()["otp"]
+    assert len(code) == 6 and code.isdigit()
+
+    verify_resp = await client.post(
+        f"/api/v1/sessions/{session_id}/auth/otp/verify",
+        json={"otp": code},
+    )
+    assert verify_resp.status_code == 200
+    return verify_resp.json()
+
+
 @pytest_asyncio.fixture
 async def e2e_env() -> AsyncIterator[tuple[object, httpx.AsyncClient, dict[str, int]]]:
     await seed_database()
-    app = create_app()
+    settings = Settings(
+        app_env="test",
+        otp_delivery_provider="mock",
+        otp_secret_key=f"e2e-test-otp-secret-{uuid4().hex}",
+    )
+    app = create_app(settings=settings)
     async with app.router.lifespan_context(app):
         async with app.state.db_session_factory() as session:
             rows = (await session.execute(select(Customer))).scalars().all()
@@ -205,6 +240,8 @@ async def test_e2e_scenario_1_order_track_unauthenticated_no_pii_and_latency(e2e
         assert "Apple Watch Series 10" in body["response_text"]
         assert "Aarav" not in body["response_text"]
         assert "9876543210" not in body["response_text"]
+        assert "tracking_number" not in body["structured_data"]
+        assert "payment_status" not in body["structured_data"]
         assert body["latency_ms"]["total_ms"] < 5000.0
     finally:
         await client.delete(f"/api/v1/sessions/{sid}")
@@ -241,7 +278,7 @@ async def test_e2e_scenario_2_auth_resume_and_cancel_paid_order_with_auto_refund
                 ),
                 IntentClassification(
                     intent="auth",
-                    sub_action="verify_mobile",
+                    sub_action="request_otp",
                     confidence=0.98,
                     entities=ExtractedEntities(mobile_number="9876543210"),
                 ),
@@ -255,16 +292,23 @@ async def test_e2e_scenario_2_auth_resume_and_cancel_paid_order_with_auto_refund
         assert t1["status"] == "requires_auth"
 
         t2 = (await _voice_post(client, sid)).json()
-        assert t2["status"] == "success"
-        assert t2["agent"] == "order_agent"
-        assert "verified" in t2["response_text"].lower()
-        assert "cancelled" in t2["response_text"].lower()
-        refund_id = t2["structured_data"]["refund_id"]
+        assert t2["status"] == "otp_required"
+        assert t2["response_text"] == ANTI_ENUMERATION_OTP_PROMPT
+        assert "9876543210" not in t2["transcript"]
+
+        t2_verified = await _complete_typed_otp(client, sid)
+        assert t2_verified["status"] == "success"
+        assert t2_verified["agent"] == "order_agent"
+        assert t2_verified["transcript"] == ""
+        assert "verified" in t2_verified["response_text"].lower()
+        assert "cancelled" in t2_verified["response_text"].lower()
+        refund_id = t2_verified["structured_data"]["refund_id"]
         assert refund_id is not None and refund_id.startswith("REF-")
 
         saved = await app.state.session_store.get_session(sid)
         assert saved is not None
-        assert saved.auth.is_authenticated is True
+        assert saved.auth.is_valid_otp_session() is True
+        assert saved.auth.auth_method == "otp_verified"
         assert saved.context.last_refund_id == refund_id
     finally:
         await client.delete(f"/api/v1/sessions/{sid}")
@@ -298,7 +342,7 @@ async def test_e2e_scenario_3_damaged_complaint_followup_status_and_duplicate_bl
                 ),
                 IntentClassification(
                     intent="auth",
-                    sub_action="verify_mobile",
+                    sub_action="request_otp",
                     confidence=0.99,
                     entities=ExtractedEntities(mobile_number="9876543210"),
                 ),
@@ -323,10 +367,13 @@ async def test_e2e_scenario_3_damaged_complaint_followup_status_and_duplicate_bl
         assert (await _voice_post(client, sid)).json()["status"] == "requires_auth"
 
         t2 = (await _voice_post(client, sid)).json()
-        assert t2["status"] == "success"
-        ticket_id = t2["structured_data"]["ticket_id"]
+        assert t2["status"] == "otp_required"
+
+        t2_verified = await _complete_typed_otp(client, sid)
+        assert t2_verified["status"] == "success"
+        ticket_id = t2_verified["structured_data"]["ticket_id"]
         created_tickets.append(ticket_id)
-        assert format_ticket_for_voice(ticket_id) in t2["response_text"]
+        assert format_ticket_for_voice(ticket_id) in t2_verified["response_text"]
 
         t3 = (await _voice_post(client, sid)).json()
         assert t3["status"] == "success"
@@ -367,7 +414,7 @@ async def test_e2e_scenario_4_refund_status_check_via_auth_resume(e2e_env) -> No
                 ),
                 IntentClassification(
                     intent="auth",
-                    sub_action="verify_mobile",
+                    sub_action="request_otp",
                     confidence=0.98,
                     entities=ExtractedEntities(mobile_number="9123456789"),
                 ),
@@ -378,11 +425,13 @@ async def test_e2e_scenario_4_refund_status_check_via_auth_resume(e2e_env) -> No
     sid = (await client.post("/api/v1/sessions")).json()["session_id"]
     try:
         assert (await _voice_post(client, sid)).json()["status"] == "requires_auth"
-        t2 = (await _voice_post(client, sid)).json()
-        assert t2["status"] == "success"
-        assert t2["agent"] == "refund_agent"
-        assert "1499" in t2["response_text"]
-        assert "pending" in t2["response_text"].lower()
+        assert (await _voice_post(client, sid)).json()["status"] == "otp_required"
+
+        t2_verified = await _complete_typed_otp(client, sid)
+        assert t2_verified["status"] == "success"
+        assert t2_verified["agent"] == "refund_agent"
+        assert "1499" in t2_verified["response_text"]
+        assert "pending" in t2_verified["response_text"].lower()
     finally:
         await client.delete(f"/api/v1/sessions/{sid}")
 
@@ -423,7 +472,7 @@ async def test_e2e_scenario_5_refund_escalation_multiturn_and_re_escalation_bloc
             [
                 IntentClassification(
                     intent="auth",
-                    sub_action="verify_mobile",
+                    sub_action="request_otp",
                     confidence=0.99,
                     entities=ExtractedEntities(mobile_number="9123456789"),
                 ),
@@ -451,7 +500,9 @@ async def test_e2e_scenario_5_refund_escalation_multiturn_and_re_escalation_bloc
 
     sid = (await client.post("/api/v1/sessions")).json()["session_id"]
     try:
-        assert (await _voice_post(client, sid)).json()["status"] == "success"
+        assert (await _voice_post(client, sid)).json()["status"] == "otp_required"
+        assert (await _complete_typed_otp(client, sid))["status"] == "success"
+
         assert (await _voice_post(client, sid)).json()["status"] == "success"
         t3 = (await _voice_post(client, sid)).json()
         assert t3["status"] == "success"
@@ -594,7 +645,7 @@ async def test_e2e_scenario_8_multiturn_cancel_it_return_window_and_goodbye_clea
             [
                 IntentClassification(
                     intent="auth",
-                    sub_action="verify_mobile",
+                    sub_action="request_otp",
                     confidence=0.98,
                     entities=ExtractedEntities(mobile_number="9876543210"),
                 ),
@@ -623,8 +674,15 @@ async def test_e2e_scenario_8_multiturn_cancel_it_return_window_and_goodbye_clea
 
     sid = (await client.post("/api/v1/sessions")).json()["session_id"]
     try:
-        assert (await _voice_post(client, sid)).json()["status"] == "success"
-        assert (await _voice_post(client, sid)).json()["status"] == "success"
+        assert (await _voice_post(client, sid)).json()["status"] == "otp_required"
+        assert (await _complete_typed_otp(client, sid))["status"] == "success"
+
+        track_body = (await _voice_post(client, sid)).json()
+        assert track_body["status"] == "success"
+        # After OTP verification, sensitive order fields are included
+        assert track_body["structured_data"]["tracking_number"] == "TRK-E2E"
+        assert track_body["structured_data"]["payment_status"] == "paid"
+
         cancel_body = (await _voice_post(client, sid)).json()
         assert cancel_body["status"] == "success"
         assert "cancelled" in cancel_body["response_text"].lower()
@@ -677,7 +735,7 @@ async def test_e2e_scenario_9_hardening_agent_exception_and_default_complaint_su
                 ),
                 IntentClassification(
                     intent="auth",
-                    sub_action="verify_mobile",
+                    sub_action="request_otp",
                     confidence=0.98,
                     entities=ExtractedEntities(mobile_number="9876543210"),
                 ),
@@ -695,8 +753,9 @@ async def test_e2e_scenario_9_hardening_agent_exception_and_default_complaint_su
         assert err_body["error"]["code"] == "agent_internal_error"
 
         assert (await _voice_post(client, sid)).json()["status"] == "requires_auth"
+        assert (await _voice_post(client, sid)).json()["status"] == "otp_required"
 
-        resumed = (await _voice_post(client, sid)).json()
+        resumed = await _complete_typed_otp(client, sid)
         assert resumed["status"] == "success"
         assert resumed["agent"] == "complaint_agent"
         created_tickets.append(resumed["structured_data"]["ticket_id"])

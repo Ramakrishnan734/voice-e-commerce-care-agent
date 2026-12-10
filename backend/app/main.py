@@ -10,6 +10,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.agents import AuthAgent, ComplaintAgent, OrderAgent, RefundAgent
+from app.api.routes.auth import router as auth_router
+from app.api.routes.dev_otp import router as dev_otp_router
 from app.api.routes.health import router as health_router
 from app.api.routes.sessions import router as sessions_router
 from app.api.routes.voice import router as voice_router
@@ -40,6 +42,7 @@ logger = logging.getLogger(__name__)
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     app_settings = settings or get_settings()
+    app_settings.validate_security_config()
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
@@ -61,7 +64,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         customer_repository = CustomerRepository(session_factory=session_factory)
         auth_agent = AuthAgent(
             repository=customer_repository,
-            max_failed_attempts=app_settings.auth_max_failed_attempts,
+            otp_delivery=otp_delivery_service,
+            otp_secret_key=app_settings.effective_otp_secret_key(),
+            otp_length=app_settings.otp_length,
+            otp_ttl_seconds=app_settings.otp_ttl_seconds,
+            max_failed_attempts=app_settings.otp_max_verify_attempts,
+            otp_resend_cooldown_seconds=app_settings.otp_resend_cooldown_seconds,
+            otp_max_resends=app_settings.otp_max_resends,
+            session_auth_ttl_seconds=app_settings.session_auth_ttl_seconds,
         )
         order_repository = OrderRepository(session_factory=session_factory)
         order_agent = OrderAgent(repository=order_repository)
@@ -79,6 +89,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 "complaint": complaint_agent,
                 "refund": refund_agent,
             },
+            otp_delivery=otp_delivery_service,
         )
         stt_service = create_stt_service(app_settings)
         tts_service = create_tts_service(app_settings)
@@ -143,6 +154,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     fastapi_app.include_router(health_router)
     fastapi_app.include_router(sessions_router, prefix=app_settings.api_v1_prefix)
     fastapi_app.include_router(voice_router, prefix=app_settings.api_v1_prefix)
+    fastapi_app.include_router(auth_router, prefix=app_settings.api_v1_prefix)
+    if app_settings.is_dev_mock_otp_allowed:
+        fastapi_app.include_router(dev_otp_router, prefix=app_settings.api_v1_prefix)
     return fastapi_app
 
 

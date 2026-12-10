@@ -73,6 +73,10 @@ async def delete_session(session_id: str, request: Request) -> SessionDeleteResp
             detail="Session not found",
         )
 
+    otp_delivery = getattr(request.app.state, "otp_delivery_service", None)
+    if otp_delivery is not None:
+        otp_delivery.clear_dev_otp(session_id)
+
     return SessionDeleteResponse(
         session_id=session_id,
         deleted=True,

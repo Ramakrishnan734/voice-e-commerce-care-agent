@@ -1,6 +1,7 @@
 """Unit and Redis-backed integration tests for the LangGraph orchestrator."""
 
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
 import json
 from uuid import uuid4
 
@@ -42,20 +43,25 @@ class _FakeAuthAgent(BaseSubAgent):
     agent_name = "auth_agent"
 
     async def execute(self, request: AgentInput) -> AgentOutput:
+        now = datetime.now(timezone.utc)
         return AgentOutput(
             agent_name=self.agent_name,
-            action_performed="verify_mobile",
+            action_performed="verify_otp",
             status="success",
             customer_response="Thank you, Aarav. Your account is verified.",
             structured_data={"customer_id": 1, "customer_name": "Aarav Sharma"},
             context_updates=ContextUpdates(
                 auth_update=AuthUpdate(
                     is_authenticated=True,
+                    auth_stage="verified",
+                    auth_method="otp_verified",
                     customer_id=1,
                     customer_name="Aarav Sharma",
-                    mobile_number="9876543210",
                     mobile_number_masked="******3210",
+                    authenticated_at=now,
+                    auth_expires_at=now + timedelta(minutes=15),
                     failed_attempts=0,
+                    clear_otp_challenge=True,
                 )
             ),
         )

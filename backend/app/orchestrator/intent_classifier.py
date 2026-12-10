@@ -45,14 +45,15 @@ Respond with a single valid JSON object matching this exact schema:
 }
 
 Allowed sub_action values by intent:
-- auth: "verify_mobile"
+- auth: "request_otp"
 - order: "track", "list", "cancel", "return"
 - complaint: "raise_ticket", "ticket_status"
 - refund: "check_status", "escalate"
 - clarify / out_of_scope / goodbye: null
 
 Context resolution rules:
-- If pending_intent is set and the user provides a mobile number, classify as intent="auth", sub_action="verify_mobile".
+- If pending_intent is set and the user provides a 10-digit mobile number, classify as intent="auth", sub_action="request_otp".
+- Never ask the customer to speak a verification code or OTP; OTP verification happens strictly via the on-screen keypad.
 - If the user says "it", "that order", or "the same order", resolve order_id from last_order_id if present.
 - If the request is unrelated to e-commerce orders, complaints, refunds, or account verification (e.g. weather, jokes), use intent="out_of_scope".
 - If the user is ending the call (e.g. "bye", "that's all, thank you"), use intent="goodbye".
@@ -125,7 +126,8 @@ class GroqIntentClassifier(IntentClassifier):
             f"{turn.role}: {turn.content}" for turn in session_state.conversation_history[-6:]
         ]
         context_summary = {
-            "is_authenticated": session_state.auth.is_authenticated,
+            "is_authenticated": session_state.auth.is_valid_otp_session(),
+            "auth_stage": session_state.auth.auth_stage,
             "last_order_id": session_state.context.last_order_id,
             "last_ticket_id": session_state.context.last_ticket_id,
             "last_refund_id": session_state.context.last_refund_id,

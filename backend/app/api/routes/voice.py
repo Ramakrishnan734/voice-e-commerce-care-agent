@@ -14,10 +14,11 @@ from app.contracts.stt_contracts import (
     STTProviderError,
 )
 from app.contracts.voice_contracts import VoiceTurnResponse
-from app.core.logging import set_session_id
+from app.core.logging import sanitize_log_text, set_session_id
 from app.orchestrator import OrchestratorGraph
 from app.services.session_store import (
     RedisSessionStore,
+    SessionLockTimeoutError,
     SessionNotFoundError,
     SessionStoreError,
 )
@@ -196,13 +197,28 @@ async def process_voice_turn(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found",
         ) from exc
+    except SessionLockTimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another request for this call is currently in progress. Please try again.",
+        ) from exc
+    except SessionStoreError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Session store unavailable.",
+        ) from exc
 
     latencies.update(orch_result.latency_ms)
+
+    if orch_result.error is not None and orch_result.error.code == "spoken_otp_not_allowed":
+        safe_transcript = "[Spoken input ignored while verification code is pending]"
+    else:
+        safe_transcript = sanitize_log_text(stt_result.text)
 
     return await _build_voice_response(
         session_id=session_id,
         tts_service=tts_service,
-        transcript=stt_result.text,
+        transcript=safe_transcript,
         response_text=orch_result.response_text,
         intent=orch_result.intent,
         agent=orch_result.agent_name,

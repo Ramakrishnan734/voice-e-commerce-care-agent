@@ -98,6 +98,19 @@ async def _insert_temp_order(
             )
 
 
+def _otp_auth(customer_id: int, customer_name: str | None = None) -> AuthContext:
+    now = datetime.now(timezone.utc)
+    return AuthContext(
+        is_authenticated=True,
+        auth_stage="verified",
+        auth_method="otp_verified",
+        customer_id=customer_id,
+        customer_name=customer_name,
+        authenticated_at=now,
+        auth_expires_at=now + timedelta(minutes=15),
+    )
+
+
 async def _cleanup_temp_order(session_factory, order_id: str) -> None:
     async with session_factory() as session:
         async with session.begin():
@@ -129,6 +142,11 @@ async def test_order_agent_track_explicit_id_unauthenticated_no_pii(db_env) -> N
     assert "Aarav" not in output.customer_response
     assert "9876543210" not in output.customer_response
     assert "example.com" not in output.customer_response
+    # Decision 4: backend omits sensitive tracking_number & payment_status before OTP verification
+    assert "tracking_number" not in output.structured_data
+    assert "payment_status" not in output.structured_data
+    assert output.structured_data["order_id"] == "ORD-1002"
+    assert output.structured_data["status"] == "shipped"
 
 
 @pytest.mark.asyncio
@@ -177,11 +195,7 @@ async def test_order_agent_track_not_found_and_wrong_owner(db_env) -> None:
             intent="order",
             sub_action="track",
             extracted_entities=ExtractedEntities(order_id="ORD-1006"),
-            auth_context=AuthContext(
-                is_authenticated=True,
-                customer_id=customer_ids["CUST-101"],
-                customer_name="Aarav Sharma",
-            ),
+            auth_context=_otp_auth(customer_ids["CUST-101"], "Aarav Sharma"),
         )
     )
     assert wrong_owner.status == "not_found"
@@ -191,11 +205,7 @@ async def test_order_agent_track_not_found_and_wrong_owner(db_env) -> None:
 async def test_order_agent_list_and_latest_for_authenticated_customer(db_env) -> None:
     session_factory, customer_ids = db_env
     agent = OrderAgent(OrderRepository(session_factory))
-    auth = AuthContext(
-        is_authenticated=True,
-        customer_id=customer_ids["CUST-101"],
-        customer_name="Aarav Sharma",
-    )
+    auth = _otp_auth(customer_ids["CUST-101"], "Aarav Sharma")
 
     listed = await agent.execute(
         AgentInput(
@@ -223,6 +233,9 @@ async def test_order_agent_list_and_latest_for_authenticated_customer(db_env) ->
     )
     assert latest.status == "success"
     assert latest.context_updates.last_order_id == "ORD-1001"
+    # OTP-verified tracking includes sensitive fields omitted for unauthenticated callers
+    assert "tracking_number" in latest.structured_data
+    assert "payment_status" in latest.structured_data
 
 
 @pytest.mark.asyncio
@@ -247,10 +260,7 @@ async def test_order_agent_cancel_paid_order_creates_pending_refund_atomically(d
                 intent="order",
                 sub_action="cancel",
                 extracted_entities=ExtractedEntities(order_id=temp_id),
-                auth_context=AuthContext(
-                    is_authenticated=True,
-                    customer_id=customer_ids["CUST-101"],
-                ),
+                auth_context=_otp_auth(customer_ids["CUST-101"]),
             )
         )
         assert output.status == "success"
@@ -296,10 +306,7 @@ async def test_order_agent_cancel_cod_order_does_not_create_refund(db_env) -> No
                 intent="order",
                 sub_action="cancel",
                 extracted_entities=ExtractedEntities(order_id=temp_id),
-                auth_context=AuthContext(
-                    is_authenticated=True,
-                    customer_id=customer_ids["CUST-103"],
-                ),
+                auth_context=_otp_auth(customer_ids["CUST-103"]),
             )
         )
         assert output.status == "success"
@@ -319,7 +326,7 @@ async def test_order_agent_cancel_cod_order_does_not_create_refund(db_env) -> No
 async def test_order_agent_cancel_rejects_shipped_and_delivered_orders(db_env) -> None:
     session_factory, customer_ids = db_env
     agent = OrderAgent(OrderRepository(session_factory))
-    auth = AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-101"])
+    auth = _otp_auth(customer_ids["CUST-101"])
 
     for oid in ("ORD-1002", "ORD-1003"):
         output = await agent.execute(
@@ -361,10 +368,7 @@ async def test_order_agent_return_eligible_order_and_rejects_expired_or_unshippe
                 intent="order",
                 sub_action="return",
                 extracted_entities=ExtractedEntities(order_id=temp_id),
-                auth_context=AuthContext(
-                    is_authenticated=True,
-                    customer_id=customer_ids["CUST-101"],
-                ),
+                auth_context=_otp_auth(customer_ids["CUST-101"]),
             )
         )
         assert ok.status == "success"
@@ -378,10 +382,7 @@ async def test_order_agent_return_eligible_order_and_rejects_expired_or_unshippe
                 intent="order",
                 sub_action="return",
                 extracted_entities=ExtractedEntities(order_id="ORD-1004"),
-                auth_context=AuthContext(
-                    is_authenticated=True,
-                    customer_id=customer_ids["CUST-102"],
-                ),
+                auth_context=_otp_auth(customer_ids["CUST-102"]),
             )
         )
         assert expired.status == "business_rule_violation"
@@ -395,10 +396,7 @@ async def test_order_agent_return_eligible_order_and_rejects_expired_or_unshippe
                 intent="order",
                 sub_action="return",
                 extracted_entities=ExtractedEntities(order_id="ORD-1002"),
-                auth_context=AuthContext(
-                    is_authenticated=True,
-                    customer_id=customer_ids["CUST-101"],
-                ),
+                auth_context=_otp_auth(customer_ids["CUST-101"]),
             )
         )
         assert not_delivered.status == "business_rule_violation"
@@ -425,10 +423,15 @@ async def test_orchestrator_multiturn_track_then_cancel_it_against_real_postgres
     )
 
     sid = f"mt-{uuid4().hex}"
+    now = datetime.now(timezone.utc)
     state = await redis_store.create_session(sid)
     state.auth.is_authenticated = True
+    state.auth.auth_stage = "verified"
+    state.auth.auth_method = "otp_verified"
     state.auth.customer_id = customer_ids["CUST-101"]
     state.auth.customer_name = "Aarav Sharma"
+    state.auth.authenticated_at = now
+    state.auth.auth_expires_at = now + timedelta(minutes=15)
     await redis_store.save_session(state)
 
     classifier = _StubClassifier(

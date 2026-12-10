@@ -139,6 +139,7 @@ class AgentOutput(BaseModel):
         "success",
         "needs_input",
         "requires_auth",
+        "otp_required",
         "not_found",
         "business_rule_violation",
         "error",

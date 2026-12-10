@@ -49,14 +49,14 @@ class RefundAgent(BaseSubAgent):
 
     async def execute(self, request: AgentInput) -> AgentOutput:
         """Dispatch refund status and escalation workflows without touching Redis."""
-        if not request.auth_context.is_authenticated or request.auth_context.customer_id is None:
+        if not request.auth_context.is_otp_verified() or request.auth_context.customer_id is None:
             return AgentOutput(
                 agent_name=self.agent_name,
                 action_performed=request.sub_action,
                 status="requires_auth",
                 customer_response=(
-                    "Please share your registered 10-digit mobile number before I check or "
-                    "escalate a refund."
+                    "Please verify your account using your registered mobile number and "
+                    "verification code before I check or escalate a refund."
                 ),
             )
 

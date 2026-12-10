@@ -2,6 +2,7 @@
 
 import ast
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,8 +24,21 @@ from app.repositories import (
     format_ticket_for_voice,
     normalize_ticket_id,
 )
+from app.services.otp import MockOTPDeliveryService
 from app.services.redis_client import close_redis_client, create_redis_client
 from app.services.session_store import RedisSessionStore
+
+
+def _otp_auth(customer_id: int) -> AuthContext:
+    now = datetime.now(timezone.utc)
+    return AuthContext(
+        is_authenticated=True,
+        auth_stage="verified",
+        auth_method="otp_verified",
+        customer_id=customer_id,
+        authenticated_at=now,
+        auth_expires_at=now + timedelta(minutes=15),
+    )
 
 
 class _StubClassifier(IntentClassifier):
@@ -80,7 +94,7 @@ def test_format_ticket_for_voice_and_normalization() -> None:
 async def test_complaint_agent_raises_ticket_with_sequence_increment(db_env) -> None:
     session_factory, customer_ids = db_env
     agent = ComplaintAgent(ComplaintRepository(session_factory))
-    auth = AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-101"])
+    auth = _otp_auth(customer_ids["CUST-101"])
     created_ids: list[str] = []
 
     try:
@@ -132,7 +146,7 @@ async def test_complaint_agent_raises_ticket_with_sequence_increment(db_env) -> 
 async def test_complaint_agent_prevents_duplicate_open_complaint(db_env) -> None:
     session_factory, customer_ids = db_env
     agent = ComplaintAgent(ComplaintRepository(session_factory))
-    auth = AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-101"])
+    auth = _otp_auth(customer_ids["CUST-101"])
     created_ids: list[str] = []
 
     try:
@@ -202,7 +216,7 @@ async def test_complaint_agent_rejects_unauthorized_or_other_customers_order(db_
             intent="complaint",
             sub_action="raise_ticket",
             extracted_entities=ExtractedEntities(order_id="ORD-1006", issue_type="damaged_item"),
-            auth_context=AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-101"]),
+            auth_context=_otp_auth(customer_ids["CUST-101"]),
         )
     )
     assert other_order.status == "not_found"
@@ -221,7 +235,7 @@ async def test_complaint_agent_checks_ticket_status_by_id_and_latest(db_env) -> 
             intent="complaint",
             sub_action="ticket_status",
             extracted_entities=ExtractedEntities(ticket_id="CMP-1001"),
-            auth_context=AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-101"]),
+            auth_context=_otp_auth(customer_ids["CUST-101"]),
         )
     )
     assert by_id.status == "success"
@@ -236,7 +250,7 @@ async def test_complaint_agent_checks_ticket_status_by_id_and_latest(db_env) -> 
             intent="complaint",
             sub_action="ticket_status",
             extracted_entities=ExtractedEntities(ticket_id="CMP-1001"),
-            auth_context=AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-102"]),
+            auth_context=_otp_auth(customer_ids["CUST-102"]),
         )
     )
     assert wrong_owner.status == "not_found"
@@ -273,14 +287,22 @@ async def test_orchestrator_auth_then_complaint_and_followup_status(
             ),
         ]
     )
+    otp_delivery = MockOTPDeliveryService()
+    secret = f"test-cmp-secret-{uuid4().hex}-padding"
+    settings = Settings(otp_secret_key=secret)
     graph = OrchestratorGraph(
         session_store=redis_store,
         classifier=classifier,
-        settings=Settings(),
+        settings=settings,
         agents={
-            "auth": AuthAgent(CustomerRepository(session_factory)),
+            "auth": AuthAgent(
+                CustomerRepository(session_factory),
+                otp_delivery=otp_delivery,
+                otp_secret_key=secret,
+            ),
             "complaint": ComplaintAgent(ComplaintRepository(session_factory)),
         },
+        otp_delivery=otp_delivery,
     )
 
     try:
@@ -288,12 +310,17 @@ async def test_orchestrator_auth_then_complaint_and_followup_status(
         assert t1.status == "requires_auth"
 
         t2 = await graph.run_turn(sid, "My mobile number is 9876543210")
-        assert t2.status == "success"
-        assert t2.intent == "complaint"
-        assert t2.agent_name == "complaint_agent"
-        ticket_id = t2.structured_data["ticket_id"]
+        assert t2.status == "otp_required"
+        code = otp_delivery.get_dev_otp(sid)
+        assert code is not None
+
+        t2_verify = await graph.verify_otp_for_session(sid, code)
+        assert t2_verify.status == "success"
+        assert t2_verify.intent == "complaint"
+        assert t2_verify.agent_name == "complaint_agent"
+        ticket_id = t2_verify.structured_data["ticket_id"]
         created_ids.append(ticket_id)
-        assert format_ticket_for_voice(ticket_id) in t2.response_text
+        assert format_ticket_for_voice(ticket_id) in t2_verify.response_text
 
         t3 = await graph.run_turn(sid, "What is the status of my complaint?")
         assert t3.status == "success"
@@ -315,7 +342,7 @@ async def test_complaint_agent_missing_order_id_requests_input(db_env) -> None:
             user_transcript="My package is damaged",
             intent="complaint",
             sub_action="raise_ticket",
-            auth_context=AuthContext(is_authenticated=True, customer_id=customer_ids["CUST-101"]),
+            auth_context=_otp_auth(customer_ids["CUST-101"]),
         )
     )
     assert res.status == "needs_input"
