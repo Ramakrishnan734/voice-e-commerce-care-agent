@@ -465,6 +465,6 @@ Executed `cd backend && .venv/bin/pytest -v` against live local PostgreSQL (`543
 ## Git Synchronization Record
 
 - **Branch:** `main`
-- **Commit Hash:** `PENDING` *(updated in follow-up metadata commit)*
+- **Commit Hash:** `334d171`
 - **Commit Message:** `feat(auth): implement typed-only OTP auth flow, REST endpoints, anti-enumeration, and security tests`
-- **Push Status:** `Pending`
+- **Push Status:** `Pushed to origin/main`
