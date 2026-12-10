@@ -22,7 +22,7 @@ class ElevenLabsTTSService(TTSService):
         self,
         *,
         api_key: Optional[str],
-        voice_id: str = "21m00Tcm4TlvDq8ikWAM",
+        voice_id: str = "EXAVITQu4vr4xnSDxMaL",
         model_id: str = "eleven_flash_v2_5",
         base_url: str = "https://api.elevenlabs.io/v1",
         timeout_seconds: float = 5.0,
