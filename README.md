@@ -46,7 +46,7 @@ Mic -> React -> FastAPI -> Groq Whisper STT -> LangGraph + Groq LLM -> {Auth | O
 | Frontend | React 18 + Vite, `MediaRecorder` |
 | API | FastAPI (Python 3.12), Pydantic v2 |
 | Speech-to-text | Groq Whisper API `whisper-large-v3-turbo`, behind a swappable `STTService` |
-| Orchestration | LangGraph `StateGraph` + Groq `llama-3.3-70b-versatile` |
+| Orchestration | LangGraph `StateGraph` + Groq `qwen/qwen3.8-27b` |
 | Text-to-speech | ElevenLabs `eleven_flash_v2_5`, behind a swappable `TTSService` |
 | Data | PostgreSQL 16 (SQLAlchemy 2.0 async + asyncpg), Redis 7 |
 | Deployment | Docker Compose (4 services), Nginx reverse proxy, AWS EC2 |

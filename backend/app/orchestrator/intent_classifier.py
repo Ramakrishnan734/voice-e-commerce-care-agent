@@ -108,7 +108,7 @@ class GroqIntentClassifier(IntentClassifier):
         self,
         *,
         api_key: Optional[str],
-        model: str = "llama-3.3-70b-versatile",
+        model: str = "qwen/qwen3.8-27b",
         base_url: str = "https://api.groq.com/openai/v1",
         timeout_seconds: float = 3.0,
         http_client: Optional[httpx.AsyncClient] = None,
