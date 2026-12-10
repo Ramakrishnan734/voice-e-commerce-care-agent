@@ -32,7 +32,11 @@ export default function App() {
   const audioRef = useRef(null);
   const audioUrlRef = useRef(null);
   const audioCtxRef = useRef(null);
+  const sourceNodeRef = useRef(null);
+  const analyserNodeRef = useRef(null);
   const rafRef = useRef(null);
+  const playbackResolverRef = useRef(null);
+  const isMountedRef = useRef(true);
 
   const {
     isRecording,
@@ -48,11 +52,15 @@ export default function App() {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
+    try {
+      sourceNodeRef.current?.disconnect();
+      analyserNodeRef.current?.disconnect();
+    } catch {
+      /* ignore already-disconnected nodes */
     }
-    setAudioLevel(0);
+    sourceNodeRef.current = null;
+    analyserNodeRef.current = null;
+    if (isMountedRef.current) setAudioLevel(0);
   }, []);
 
   const releaseAudioUrl = useCallback(() => {
@@ -62,34 +70,77 @@ export default function App() {
     }
   }, []);
 
+  const stopPlayback = useCallback(
+    (interrupted = true) => {
+      const audio = audioRef.current;
+      if (audio) {
+        audio.onplaying = null;
+        audio.onended = null;
+        audio.onerror = null;
+        audio.pause();
+        audio.src = "";
+        audioRef.current = null;
+      }
+      stopAudioAnalysis();
+      releaseAudioUrl();
+      if (playbackResolverRef.current) {
+        const resolve = playbackResolverRef.current;
+        playbackResolverRef.current = null;
+        resolve({ interrupted });
+      }
+    },
+    [releaseAudioUrl, stopAudioAnalysis]
+  );
+
   const refreshHealth = useCallback(async () => {
     const res = await checkHealth();
-    setHealthStatus(res.ok ? "connected" : "offline");
+    if (isMountedRef.current) {
+      setHealthStatus(res.ok ? "connected" : "offline");
+    }
     return res.ok;
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     refreshHealth();
     return () => {
-      stopAudioAnalysis();
-      releaseAudioUrl();
+      isMountedRef.current = false;
+      cancel();
+      stopPlayback(true);
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
     };
-  }, [refreshHealth, stopAudioAnalysis, releaseAudioUrl]);
+  }, [refreshHealth, cancel, stopPlayback]);
 
   const startAudioAnalysis = useCallback((audio) => {
     try {
+      const prefersReducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      if (prefersReducedMotion) return;
+
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
-      const ctx = new AudioCtx();
+
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+
       const source = ctx.createMediaElementSource(audio);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 64;
       source.connect(analyser);
       analyser.connect(ctx.destination);
-      audioCtxRef.current = ctx;
+      sourceNodeRef.current = source;
+      analyserNodeRef.current = analyser;
 
       const data = new Uint8Array(analyser.frequencyBinCount);
       const tick = () => {
+        if (!analyserNodeRef.current || !isMountedRef.current) return;
         analyser.getByteFrequencyData(data);
         let sum = 0;
         for (let i = 0; i < data.length; i += 1) sum += data[i];
@@ -105,34 +156,42 @@ export default function App() {
 
   const playResponse = useCallback(
     (turn) => {
-      if (!turn.audio_base64 || turn.tts_fallback) return Promise.resolve();
-      releaseAudioUrl();
-      stopAudioAnalysis();
+      if (!turn.audio_base64 || turn.tts_fallback) {
+        return Promise.resolve({ interrupted: false });
+      }
+      stopPlayback(true);
 
       audioUrlRef.current = base64ToAudioUrl(turn.audio_base64, turn.audio_mime_type);
       const audio = new Audio(audioUrlRef.current);
       audioRef.current = audio;
 
       return new Promise((resolve) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
+        playbackResolverRef.current = resolve;
+
+        const finish = (interrupted = false) => {
+          if (audioRef.current !== audio && playbackResolverRef.current !== resolve) return;
+          audio.onplaying = null;
+          audio.onended = null;
+          audio.onerror = null;
+          if (audioRef.current === audio) audioRef.current = null;
           stopAudioAnalysis();
           releaseAudioUrl();
-          resolve();
+          if (playbackResolverRef.current === resolve) {
+            playbackResolverRef.current = null;
+            resolve({ interrupted });
+          }
         };
 
         audio.onplaying = () => {
-          setUiState("speaking");
+          if (isMountedRef.current) setUiState("speaking");
           startAudioAnalysis(audio);
         };
-        audio.onended = finish;
-        audio.onerror = finish;
-        audio.play().catch(finish);
+        audio.onended = () => finish(false);
+        audio.onerror = () => finish(false);
+        audio.play().catch(() => finish(false));
       });
     },
-    [releaseAudioUrl, startAudioAnalysis, stopAudioAnalysis]
+    [releaseAudioUrl, startAudioAnalysis, stopAudioAnalysis, stopPlayback]
   );
 
   const handleStartCall = useCallback(async () => {
@@ -141,7 +200,7 @@ export default function App() {
     try {
       const session = await startSession();
       setSessionId(session.session_id);
-      setHealthStatus("connected");
+      refreshHealth();
       setSupportContext(INITIAL_SUPPORT_CONTEXT);
       setMessages([
         {
@@ -153,17 +212,15 @@ export default function App() {
       setLastLatency(null);
       setUiState("idle");
     } catch (err) {
-      setHealthStatus("offline");
-      setErrorMessage(err.message || "Could not start the call.");
+      await refreshHealth();
+      setErrorMessage(err.message || "Could not start the call. Backend may be unavailable.");
       setUiState("error");
     }
-  }, [clearPermissionError]);
+  }, [clearPermissionError, refreshHealth]);
 
   const handleEndCall = useCallback(async () => {
     if (isRecording) cancel();
-    audioRef.current?.pause();
-    stopAudioAnalysis();
-    releaseAudioUrl();
+    stopPlayback(true);
 
     if (sessionId) {
       try {
@@ -179,13 +236,24 @@ export default function App() {
       { role: "system", text: "Call ended", timestamp: formatTimestamp() },
     ]);
     setUiState("ended");
-  }, [isRecording, cancel, stopAudioAnalysis, releaseAudioUrl, sessionId]);
+  }, [isRecording, cancel, stopPlayback, sessionId]);
 
   const handleCancelRecording = useCallback(() => {
     cancel();
     setErrorMessage("");
     setUiState("idle");
   }, [cancel]);
+
+  useEffect(() => {
+    if (!isRecording) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        handleCancelRecording();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isRecording, handleCancelRecording]);
 
   const handleRetry = useCallback(async () => {
     setErrorMessage("");
@@ -218,6 +286,8 @@ export default function App() {
     setUiState("processing");
     try {
       const turn = await sendVoiceTurn(sessionId, blob);
+      if (!isMountedRef.current) return;
+
       const now = formatTimestamp();
       const category = classifyMessageCategory(turn);
 
@@ -238,7 +308,8 @@ export default function App() {
       ]);
 
       if (turn.audio_base64 && !turn.tts_fallback) {
-        await playResponse(turn);
+        const playback = await playResponse(turn);
+        if (!isMountedRef.current || playback?.interrupted) return;
       }
 
       if (turn.session_ended) {
@@ -252,16 +323,18 @@ export default function App() {
         setUiState("idle");
       }
     } catch (err) {
+      if (!isMountedRef.current) return;
       if (err.status === 404) {
         setSessionId(null);
         setErrorMessage("This call session has expired. Please start a new call.");
         setUiState("error");
       } else {
+        refreshHealth();
         setErrorMessage(err.message || "Could not process your request.");
         setUiState("error");
       }
     }
-  }, [uiState, sessionId, isRecording, start, stop, playResponse]);
+  }, [uiState, sessionId, isRecording, start, stop, playResponse, refreshHealth]);
 
   const activeError = errorMessage || permissionError || "";
 

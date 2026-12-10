@@ -139,6 +139,12 @@ Transformed the minimal vertical-slice frontend into a commercial Light Minimal 
 
 ### Redesign Git Synchronization Record
 - **Branch name:** `main`
-- **Commit hash:** `ffc6d97`
+- **Commit hash:** `ffc6d97` (plus hardening pass recorded below)
 - **Commit message:** `feat(frontend): redesign voice assistant with light SaaS UI and animated orb`
 - **Push status:** Pushed to `origin/main`
+
+### Post-Redesign Hardening Pass (`2026-12-10`)
+- Added reusable lazy `AudioContext` + per-turn node disconnect, interruption-safe `stopPlayback()` (detaching handlers, clearing `src`, resolving pending promise, revoking Object URL), and unmount cleanup in `frontend/src/App.jsx`.
+- Hardened `checkHealth()` in `frontend/src/api/voiceApi.js` to require `status === "ok" && postgres === "ok" && redis === "ok"`.
+- Added `Escape`-to-cancel recording keyboard support and `:focus-visible` focus rings in `frontend/src/App.css`.
+- Re-verified: `npm test` (`9 passed`), `npm run build` (`159.37 kB` JS / `51.60 kB` gzip), `npm audit --omit=dev` (`0 vulnerabilities`), and `pytest -q` (`81 passed`).

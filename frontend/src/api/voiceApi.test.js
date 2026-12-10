@@ -62,12 +62,17 @@ describe("pickSupportedMimeType", () => {
 });
 
 describe("checkHealth", () => {
-  it("returns ok: true when /health responds 200 ok and ok: false on network failure", async () => {
+  it("returns ok: true only when status, postgres, and redis are ok", async () => {
     const okFetch = vi.fn().mockResolvedValue(jsonResponse({ status: "ok", postgres: "ok", redis: "ok" }, 200));
     await expect(checkHealth(okFetch)).resolves.toMatchObject({ ok: true, status: "ok" });
 
+    const degradedFetch = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ status: "degraded", postgres: "error", redis: "ok" }, 200));
+    await expect(checkHealth(degradedFetch)).resolves.toMatchObject({ ok: false, status: "degraded" });
+
     const failFetch = vi.fn().mockRejectedValue(new Error("offline"));
-    await expect(checkHealth(failFetch)).resolves.toEqual({ ok: false });
+    await expect(checkHealth(failFetch)).resolves.toEqual({ ok: false, status: "unreachable" });
   });
 });
 

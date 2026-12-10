@@ -12,11 +12,13 @@ const API_V1 = resolveApiV1();
 export async function checkHealth(fetchImpl = fetch) {
   try {
     const response = await fetchImpl(`${API_BASE}/health`);
-    if (!response.ok) return { ok: false };
+    if (!response.ok) return { ok: false, status: "unavailable" };
     const data = await response.json();
-    return { ok: data?.status === "ok", ...data };
+    const isHealthy =
+      data?.status === "ok" && data?.postgres === "ok" && data?.redis === "ok";
+    return { ok: isHealthy, ...data };
   } catch {
-    return { ok: false };
+    return { ok: false, status: "unreachable" };
   }
 }
 
