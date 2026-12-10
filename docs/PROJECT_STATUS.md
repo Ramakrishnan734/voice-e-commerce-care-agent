@@ -17,7 +17,7 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **Completed (`17 / 17` Milestones — Baseline + OTP Security Upgrade Complete)**
+- **Current Overall Status:** **All 17 / 17 Engineering Milestones Completed & Locally Verified *(AWS EC2 Cloud Deployment & Live Twilio SMS Not Yet Executed)***
 - **Last Updated:** `2026-12-10`
 
 ---
@@ -51,7 +51,7 @@
 | 10 | Complaint Agent | Completed | [10-complaint-agent.md](milestones/10-complaint-agent.md) | `ComplaintRepository` (`complaint_ticket_seq` `CMP-XXXX`, duplicate check) + stateless `ComplaintAgent` wired into `OrchestratorGraph`, `8/8` M10 tests passing (`64 passed, 2 skipped` total) |
 | 11 | Refund Agent | Completed | [11-refund-agent.md](milestones/11-refund-agent.md) | `RefundRepository` (SLA escalation rules) + stateless `RefundAgent` wired into `OrchestratorGraph`, `6/6` M11 tests passing (`70 passed, 2 skipped` total) |
 | 12 | End-to-End Testing & Hardening | Completed | [12-end-to-end-testing.md](milestones/12-end-to-end-testing.md) | Orchestrator & frontend hardening, 9 full E2E scenarios, `API_REFERENCE.md`, `DATABASE_SCHEMA.md`; backend `79 passed, 2 skipped`, frontend `6 passed`, `0` prod npm vulnerabilities |
-| 13 | Dockerization & AWS EC2 Deployment | Completed | [13-docker-and-deployment.md](milestones/13-docker-and-deployment.md) | `backend/Dockerfile` (`uv`, non-root `appuser`), `frontend/Dockerfile` + `nginx.conf`, `docker-compose.yml`, `DEPLOYMENT_AWS_EC2.md`; `compose config`, `frontend` build & `nginx -t` passed (live `backend` build deferred due to local PyPI throttling) |
+| 13 | Dockerization & AWS EC2 Deployment | Completed | [13-docker-and-deployment.md](milestones/13-docker-and-deployment.md) | `backend/Dockerfile` (`uv`, non-root `appuser`), `frontend/Dockerfile` + `nginx.conf`, `docker-compose.yml`, `DEPLOYMENT_AWS_EC2.md`; full 4-container local Docker Compose build & smoke test (`/health` 200, `POST /api/v1/sessions` 201) + production fail-fast OTP guards verified *(AWS EC2 cloud deployment not yet executed)* |
 | 14 | Final Validation & Portfolio Handoff | Completed | [14-final-validation.md](milestones/14-final-validation.md) | Portfolio `README.md`, `81 passed, 0 skipped` backend tests (incl. live STT/TTS), `6 passed` frontend, `1,464 ms` live E2E turn, user-verified browser voice calls, clean secret audit (`100.00%`) |
 | 15 | OTP Authentication Backend Foundation | Completed | [15-otp-auth-foundation.md](milestones/15-otp-auth-foundation.md) | `customers.is_phone_verified`, OTP HMAC crypto + `Mock`/`Twilio` delivery with prod guard, log redaction, plaintext-free Redis `SessionAuthState`, session mutex & HMAC rate limits (`89 passed, 0 skipped`) |
 | 16 | Backend OTP Auth Flow, Endpoints & Authz Enforcement | Completed | [16-otp-backend-flow.md](milestones/16-otp-backend-flow.md) | 2-step stateless OTP `AuthAgent`, `otp_pending_guard` spoken-OTP/bypass defense, `POST /auth/otp/verify` & `/resend`, dev-only `GET /dev/otp/{id}`, strict anti-enumeration, unauth `order.track` redaction, 11 security tests (`100 passed, 0 skipped`) |
@@ -61,28 +61,19 @@
 
 ## D. Current Development Position
 
-- **Current Phase:** Post-MVP Security Upgrade — OTP Authentication (Completed)
+- **Current Phase:** Portfolio Readiness & Documentation Synchronization (Completed; Local Verification Complete — Cloud Deployment Pending User Approval)
 - **Current Milestone:** `17 — React 6-Digit OTP Keypad UI & Full E2E Verification` (Completed)
 - **Already Implemented:**
-  - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main`, `.gitignore`, and `origin` remote configured (`main` pushed).
-  - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–09 records).
-  - Backend scaffolding (`backend/`): Python 3.12 venv, `Settings`, structured JSON logging with PII masking, Pydantic v2 contracts, PostgreSQL 4-table schema + idempotent seeder, async Redis client, `GET /health`.
-  - Input Audio Pipeline (`backend/app/services/stt/`): `AudioValidator`, `STTService` ABC, `GroqWhisperSTTService` (`whisper-large-v3-turbo`), silence/confidence/hallucination filtering.
-  - Orchestrator & Session (`backend/app/orchestrator/`, `backend/app/services/session_store.py`, `backend/app/api/routes/sessions.py`): single-writer `RedisSessionStore`, `POST/DELETE /api/v1/sessions`, pure-LLM `GroqIntentClassifier` with JSON repair, compiled LangGraph `OrchestratorGraph`.
-  - Order Vertical Slice Core (`backend/app/repositories/order_repository.py`, `backend/app/agents/order_agent.py`): transactional `OrderRepository` + stateless `OrderAgent` wired into `OrchestratorGraph`.
-  - Output TTS & Voice Endpoint (`backend/app/services/tts/`, `backend/app/api/routes/voice.py`): `ElevenLabsTTSService` (`eleven_flash_v2_5`) with graceful fallback + `POST /api/v1/sessions/{id}/voice` returning `VoiceTurnResponse`.
-  - React Frontend (`frontend/`): Vite + React 18 mic-button call UI, `useVoiceRecorder`, `voiceApi.js` (`5/5` vitest tests, `npm run build` OK).
-  - Authentication Agent (`backend/app/repositories/customer_repository.py`, `backend/app/agents/auth_agent.py`): mobile normalization, masked DB lookup, 3-attempt lockout, post-auth resume.
-  - Complaint Agent (`backend/app/repositories/complaint_repository.py`, `backend/app/agents/complaint_agent.py`): sequence-backed `CMP-XXXX` tickets, duplicate-open prevention, voice ticket formatting.
-  - Refund Agent (`backend/app/repositories/refund_repository.py`, `backend/app/agents/refund_agent.py`): ownership-scoped status lookups & SLA-enforced escalation.
-  - E2E Testing & Hardening (`backend/tests/test_e2e_scenarios.py`, `docs/API_REFERENCE.md`, `docs/DATABASE_SCHEMA.md`): 9 full-stack REST scenarios, orchestrator exception/default hardening, same-origin frontend proxy fix (`79 passed, 2 skipped` backend; `6 passed` frontend; `0` prod npm vulnerabilities).
-  - Dockerization & EC2 (`backend/Dockerfile`, `frontend/Dockerfile`, `frontend/nginx.conf`, `docker-compose.yml`, `docs/DEPLOYMENT_AWS_EC2.md`): `docker compose config`, `frontend` image build, and `nginx -t` verified.
-  - Final Validation & Handoff (`README.md`, `docs/milestones/14-final-validation.md`): portfolio README, `81 passed, 0 skipped` live-API regression, `1,464 ms` live E2E voice turn, user-verified browser mic-to-speaker calls, clean secret scan.
-  - OTP Authentication Foundation (`backend/app/services/otp/`, `customers.is_phone_verified`, `RedisSessionStore` locks/rate-limits, OTP log redaction): `8/8` M15 tests + `81/81` existing tests passing (`89 passed, 0 skipped`).
-  - Backend Typed-Only OTP Flow & Security Enforcement (`auth_agent.py`, `nodes.py`, `graph.py`, `api/routes/auth.py`, `api/routes/dev_otp.py`, `order_agent.py`/`complaint_agent.py`/`refund_agent.py`, `test_otp_security.py`): `11/11` security tests + `89/89` existing tests passing (`100 passed, 0 skipped`).
-  - React 6-Digit OTP Keypad UI & Full E2E Verification (`OtpVerificationCard.jsx`, `otpHelpers.js`, `voiceApi.js`, `App.jsx`, `App.css`, `sessionContext.js`): `14/14` Vitest tests, clean Vite prod build (dev badge tree-shaken), `0` prod npm vulns, `100/100` backend pytest, 5 live voice + typed-OTP E2E scenarios, and desktop/mobile browser check passed.
+  - Monorepo on `main` synchronized with GitHub `origin/main` and clean secret audit (`.env` gitignored).
+  - Architecture, API, database, deployment, and complete milestone documentation (`docs/00`–`03`, `API_REFERENCE.md`, `DATABASE_SCHEMA.md`, `DEPLOYMENT_AWS_EC2.md`, `README.md`, and `docs/milestones/01`–`17`).
+  - Backend FastAPI + Python 3.12 (`backend/`): fail-fast security config (`Settings.validate_security_config()`), JSON logging with PII/OTP redaction, Pydantic v2 contracts, PostgreSQL 4-table schema (`customers.is_phone_verified`, `orders`, `complaints`, `refunds`) + idempotent seeder, async Redis client, `GET /health`.
+  - Input & Output Voice Pipelines: Groq Whisper STT (`whisper-large-v3-turbo`) with silence/confidence/hallucination gates + ElevenLabs TTS (`eleven_flash_v2_5`, voice Sarah) with graceful text fallback (`POST /api/v1/sessions/{id}/voice`).
+  - Single-Writer LangGraph Orchestrator & Redis Session Store: `RedisSessionStore` (`1800s` sliding TTL, per-session mutex `lock:session:{id}`, cross-session HMAC rate-limit counters), pure-LLM `GroqIntentClassifier` (`qwen/qwen3.8-27b`), `otp_pending_guard`, and post-OTP auto-resume.
+  - Stateless Sub-Agents & Row-Locked Repositories: `AuthAgent` (typed-only 6-digit HMAC OTP, anti-enumeration decoy challenges, cooldown/resend/lockout), `OrderAgent` (unauthenticated `order.track` backend field redaction, atomic cancel+refund, 7-day return window), `ComplaintAgent` (`CMP-XXXX` sequence, duplicate block), and `RefundAgent` (SLA-gated escalation).
+  - React Light Minimal SaaS Frontend (`frontend/`): animated state-reactive `VoiceOrb`, `Header`, `CallControls`, `OtpVerificationCard` (6-box typed keypad + `import.meta.env.DEV`-only mock badge tree-shaken in production), `SupportContextStrip`, `ConversationTranscript`, `useVoiceRecorder`, `voiceApi.js`, and `otpHelpers.js`.
+  - Dockerization & Local Stack Verification: `backend/Dockerfile`, `frontend/Dockerfile` + `nginx.conf`, `docker-compose.yml` (local dev mock OTP onboarding + strict production Twilio/secret fail-fast guards verified inside built container), and `DEPLOYMENT_AWS_EC2.md`.
 - **Remaining in Current Milestone:** None.
-- **Immediate Next Action:** Project complete; optionally run `docker compose up -d --build` when deploying to AWS EC2 per [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md).
+- **Immediate Next Action:** Optionally test live microphone-to-keypad interaction in the browser (`http://127.0.0.1:5173`) and deploy to AWS EC2 with TLS + Twilio credentials when approved.
 
 ---
 
@@ -112,7 +103,9 @@
 
 | Item | Type | Impact | Action Needed |
 |---|---|---|---|
-| Local `backend` Docker image build & 4-container `up` smoke test | Deferred Optional Verification | Local Docker Desktop throttled `files.pythonhosted.org` (~21 kB/s) | Run `docker compose up -d --build` on AWS EC2 or unthrottled Docker network |
+| AWS EC2 cloud deployment & HTTPS/TLS termination | Not Executed (Out of Local Scope) | Application is locally verified only; no public cloud URL yet | Provision EC2 + Caddy TLS + Twilio creds per [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) when user approves deployment |
+| Live Twilio SMS delivery verification | Unverified External Integration | Twilio REST client verified via `httpx.MockTransport` unit tests, not live SMS | Test with real Twilio account during cloud staging/deployment |
+| Live interactive browser mic-to-OTP-keypad run | Optional Manual UI Check | Keypad verified via Vitest, production bundle tree-shaking, and live API voice E2E; not screenshotted inside browser after mic upload | Run one live call in `http://127.0.0.1:5173/` (`Cancel ORD-1001` -> speak `9876543210` -> enter 6-digit code) |
 
 ---
 
@@ -121,8 +114,10 @@
 | Item | Severity | Affected Component | Current Status | Planned Action |
 |---|---|---|---|---|
 | Mobile-number-only auth (no OTP) | Resolved | Auth Agent, Orchestrator & React UI | Replaced end-to-end by backend-enforced typed-only 6-digit OTP across M15–M17 | None |
-| Sequential REST audio latency (~2.2s–4.5s) | Low (Design Constraint) | End-to-End Pipeline | Documented in Gap 7 | Use Groq Turbo/Flash & ElevenLabs Flash v2.5; instrument per-stage `latency_ms` |
-| Local dev Postgres mapped to host port `5433` | Low | Local Dev Docker Compose | Resolved | Mapped `voicecare-postgres-dev` to `5433:5432` to avoid colliding with another running container on `5432` |
+| AWS EC2 deployment & live Twilio SMS | Informational (Unverified) | Cloud Deployment & SMS | Local 4-container Docker Compose & prod fail-fast guards verified; EC2/live Twilio not yet run | Execute only upon explicit deployment approval |
+| Sequential REST audio latency (`~1.5s–2.2s` observed locally) | Low (Design Constraint) | End-to-End Pipeline | Documented in Gap 7; measured across live Groq + ElevenLabs E2E turns | Acceptable for non-streaming REST architecture |
+| No Alembic schema migrations | Low | PostgreSQL Schema | Uses `init.sql` + SQLAlchemy `create_all` | Add Alembic if evolving persisted production databases |
+| Local dev Postgres mapped to host port `5433` | Low | Local Dev Docker Compose | Resolved | Mapped `voicecare-postgres-dev` to `5433:5432` to avoid colliding with port `5432` |
 | Default `python3` is 3.14.7 locally | Low | Backend Environment | Resolved by pinning 3.12 | Use `/opt/homebrew/bin/python3.12` (3.12.14) locally and `python:3.12-slim` in Docker |
 
 ---
@@ -132,7 +127,7 @@
 - [00-original-system-design.md](00-original-system-design.md) — Verbatim baseline system design
 - [01-project-analysis.md](01-project-analysis.md) — Phase 1 complete system analysis
 - [02-architecture-finalization.md](02-architecture-finalization.md) — Phase 2 gap resolutions, DB schema, contracts, and LangGraph topology
-- [03-implementation-roadmap.md](03-implementation-roadmap.md) — Phase 3 14-milestone roadmap
+- [03-implementation-roadmap.md](03-implementation-roadmap.md) — Phase 3 17-milestone roadmap (baseline 01–14 + OTP security upgrade 15–17)
 - [API_REFERENCE.md](API_REFERENCE.md) — Complete REST endpoint and `VoiceTurnResponse` reference
 - [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md) — PostgreSQL ER diagram, constraints, business rules, and seeded mock dataset
 - [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) — Production AWS EC2 Docker Compose deployment runbook
@@ -169,14 +164,16 @@
   # Expected: {"status":"ok","postgres":"ok","redis":"ok"}
   ```
 
-- **6. Full-stack production Docker Compose (on AWS EC2 or unthrottled Docker host):**
+- **6. Full-stack local Docker Compose (with `.env.example` `APP_ENV=development` & `OTP_DELIVERY_PROVIDER=mock`):**
   ```bash
-  cp .env.example .env   # add real GROQ_API_KEY, ELEVENLABS_API_KEY, and DB password
+  cp .env.example .env   # add real GROQ_API_KEY and ELEVENLABS_API_KEY
   docker compose up -d --build
   ```
+  *For production (`APP_ENV=production`), set `OTP_DELIVERY_PROVIDER=twilio`, a 32+ char `OTP_SECRET_KEY`, and `TWILIO_*` credentials per [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md).*
 
 ---
 
 ## J. Next Steps
 
-1. All 17 milestones are complete (`100.00%`). Follow [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) when deploying to AWS EC2.
+1. All 17 engineering milestones and local verification checks (including 4-container Docker Compose smoke test and production startup guards) are complete (`100.00%`).
+2. Cloud deployment on AWS EC2 with TLS and live Twilio SMS remains optional and unexecuted; follow [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) when approved.

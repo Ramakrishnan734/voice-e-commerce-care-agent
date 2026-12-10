@@ -117,3 +117,11 @@ Nginx proxies `GET /health` -> `http://backend:8000/health` and `/api/*` -> `htt
 - **Files included:** `.env.example`, `backend/.dockerignore`, `backend/Dockerfile`, `frontend/.dockerignore`, `frontend/nginx.conf`, `frontend/Dockerfile`, `docker-compose.yml`, `docs/DEPLOYMENT_AWS_EC2.md`, `docs/milestones/13-docker-and-deployment.md`, `docs/PROJECT_STATUS.md`
 - **Tests performed before committing:** `docker compose config --quiet`, `frontend` Docker build, `nginx -t`
 - **Push status:** Pushed to `origin/main`
+
+---
+
+## Post-OTP Docker & Security Guard Addendum (2026-12-10)
+
+- **Configuration Hardening:** Added explicit `OTP_DELIVERY_PROVIDER`, `OTP_SECRET_KEY`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER` environment declarations to `docker-compose.yml` (defaulting `APP_ENV` to `production` and `OTP_DELIVERY_PROVIDER` to `twilio` while honoring `APP_ENV=development` + `OTP_DELIVERY_PROVIDER=mock` from `.env` for safe local Docker onboarding). Extended `Settings.validate_security_config()` to also fail fast if production Twilio credentials are missing.
+- **Full 4-Container Smoke Test Verified:** Built `voice-ecommerce-care-agent-backend` (`7.0s`) and `frontend` images and ran `FRONTEND_PORT=18080 docker compose -p voicecare-smoke --env-file .env.example up -d --build --wait` — all 4 containers reached `healthy`, `GET /health` returned `{"status":"ok","postgres":"ok","redis":"ok"}`, and `POST /api/v1/sessions` returned `201 Created` through Nginx.
+- **Container-Level Production Guard Checks Verified:** Confirmed inside `voice-ecommerce-care-agent-backend:latest` that `APP_ENV=production` rejects `mock`, rejects placeholder/short `OTP_SECRET_KEY`, rejects empty Twilio credentials, and unmounts `/api/v1/dev/otp/{session_id}`. AWS EC2 cloud deployment and live Twilio SMS remain unexecuted.

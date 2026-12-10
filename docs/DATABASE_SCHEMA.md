@@ -20,6 +20,7 @@ erDiagram
         varchar full_name
         varchar mobile_number UK
         varchar email UK
+        boolean is_phone_verified
         timestamptz created_at
     }
 
@@ -94,8 +95,8 @@ erDiagram
 
 | Domain | Rule | Enforcement Layer |
 |---|---|---|
-| **Auth** | Mobile-number-only verification (no OTP, documented MVP scope), normalized 10 digits, 3 failed attempts lock session, masked logs (`******3210`) | `CustomerRepository` + `AuthAgent` + `OrchestratorNodes` |
-| **Order Track** | Explicit `order_id` allowed read-only without auth (shipping status only, zero PII); personal listing requires auth + ownership | `OrchestratorNodes` + `OrderAgent` |
+| **Auth** | Typed-only 6-digit HMAC-SHA256 OTP sent only to `is_phone_verified = TRUE` customers; strict anti-enumeration decoys for unregistered/unverified numbers; `otp_pending_guard` blocks spoken OTPs; 180s expiry, single-use consumption, 3-attempt lockout, 30s cooldown, max 2 resends, cross-session Redis rate limits, masked logs (`******3210`) | `CustomerRepository` + `AuthAgent` + `OrchestratorGraph` + `RedisSessionStore` |
+| **Order Track** | Explicit `order_id` allowed read-only without auth, with `tracking_number` and `payment_status` stripped on the backend until `auth_method == "otp_verified"`; personal listing requires OTP auth + ownership | `OrchestratorNodes` + `OrderAgent` |
 | **Order Cancel** | Allowed only if `status IN ('placed', 'confirmed', 'packed')`; locks row (`FOR UPDATE`); atomically inserts `pending` `REF-XXXX` refund if `payment_status == 'paid'` | `OrderRepository.cancel_order()` |
 | **Order Return** | Allowed only if `status == 'delivered'` AND `NOW() <= delivered_at + return_window_days` | `OrderRepository.request_return()` |
 | **Complaint Raise** | Requires authenticated owner of order; blocks duplicate active (`open`/`in_review`) complaint on `(order_id, issue_type)`; allocates `CMP-XXXX` via `complaint_ticket_seq` | `ComplaintRepository.create_complaint()` |
@@ -107,11 +108,11 @@ erDiagram
 
 ### Customers
 
-| Code | Name | Mobile | Email |
-|---|---|---|---|
-| `CUST-101` | Aarav Sharma | `9876543210` | `aarav.sharma@example.com` |
-| `CUST-102` | Priya Nair | `9123456789` | `priya.nair@example.com` |
-| `CUST-103` | Rohan Verma | `9988776655` | `rohan.verma@example.com` |
+| Code | Name | Mobile | Phone Verified | Email |
+|---|---|---|---|---|
+| `CUST-101` | Aarav Sharma | `9876543210` | `TRUE` | `aarav.sharma@example.com` |
+| `CUST-102` | Priya Nair | `9123456789` | `TRUE` | `priya.nair@example.com` |
+| `CUST-103` | Rohan Verma | `9988776655` | `TRUE` | `rohan.verma@example.com` |
 
 ### Orders
 

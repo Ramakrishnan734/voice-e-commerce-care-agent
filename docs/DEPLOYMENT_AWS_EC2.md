@@ -8,7 +8,14 @@
   - Because Speech-to-Text uses **Groq Whisper API (`whisper-large-v3-turbo`)** instead of a local PyTorch model, the backend container stays lightweight and avoids RAM OOM on small instances.
 - **OS:** Ubuntu `24.04 LTS` (64-bit x86 or ARM64)
 - **Storage:** `20 GB` gp3 EBS volume
-- **API Keys Ready:** `GROQ_API_KEY` and `ELEVENLABS_API_KEY`
+- **API Keys & Secrets Ready:**
+  - `GROQ_API_KEY` (Whisper STT + Groq LLM)
+  - `ELEVENLABS_API_KEY` (TTS)
+  - `OTP_SECRET_KEY` (generate with `openssl rand -hex 32`; must be `>= 32` characters)
+  - Twilio SMS credentials (`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`) for production OTP delivery
+
+> [!NOTE]
+> This runbook documents the verified production Docker Compose topology and startup guards. **Actual AWS EC2 provisioning and live Twilio SMS delivery have not yet been executed in this repository's verification runs.**
 
 ---
 
@@ -56,12 +63,20 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-Edit `.env` (`nano .env`) and set production values:
+Edit `.env` (`nano .env`) and set **all mandatory production values**:
 - `APP_ENV=production`
 - `POSTGRES_PASSWORD=<strong-random-password>`
 - `GROQ_API_KEY=<your-real-groq-key>`
 - `ELEVENLABS_API_KEY=<your-real-elevenlabs-key>`
+- `OTP_DELIVERY_PROVIDER=twilio` *(required — startup fails fast if left as `mock`)*
+- `OTP_SECRET_KEY=<32+ char random secret from: openssl rand -hex 32>` *(required — startup fails fast on placeholder or `<32` chars)*
+- `TWILIO_ACCOUNT_SID=<your-twilio-account-sid>` *(required — startup fails fast if empty)*
+- `TWILIO_AUTH_TOKEN=<your-twilio-auth-token>` *(required — startup fails fast if empty)*
+- `TWILIO_FROM_NUMBER=<your-e164-twilio-sender-number>` *(required — startup fails fast if empty)*
 - `CORS_ORIGINS=https://your-domain.com` (or `http://<EC2_PUBLIC_IP>`)
+
+> [!IMPORTANT]
+> In `APP_ENV=production`, the backend intentionally refuses to start if `OTP_DELIVERY_PROVIDER=mock`, if `OTP_SECRET_KEY` is weak/placeholder, or if any Twilio credential is blank. Additionally, `GET /api/v1/dev/otp/{session_id}` is completely unmounted (`404`) and the frontend production bundle strips the `"Dev Mode Mock OTP"` badge at build time.
 
 ---
 
@@ -82,6 +97,9 @@ curl -s http://127.0.0.1/health
 
 curl -s -X POST http://127.0.0.1/api/v1/sessions
 # Expected: {"session_id":"...","status":"active",...}
+
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1/api/v1/dev/otp/probe
+# Expected in production: 404 (dev-only mock OTP route must be unmounted)
 ```
 
 ---
