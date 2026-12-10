@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { endSession, resolveApiV1, sendVoiceTurn, startSession } from "./voiceApi.js";
+import { checkHealth, endSession, resolveApiV1, sendVoiceTurn, startSession } from "./voiceApi.js";
 import { pickSupportedMimeType } from "../hooks/useVoiceRecorder.js";
+import {
+  INITIAL_SUPPORT_CONTEXT,
+  classifyMessageCategory,
+  extractSupportContext,
+} from "../utils/sessionContext.js";
 
 const jsonResponse = (body, status = 200) => ({
   ok: status < 400,
@@ -53,5 +58,57 @@ describe("pickSupportedMimeType", () => {
     expect(pickSupportedMimeType((t) => t === "audio/mp4")).toBe("audio/mp4");
     expect(pickSupportedMimeType(() => false)).toBe("");
     expect(pickSupportedMimeType(undefined)).toBe("");
+  });
+});
+
+describe("checkHealth", () => {
+  it("returns ok: true when /health responds 200 ok and ok: false on network failure", async () => {
+    const okFetch = vi.fn().mockResolvedValue(jsonResponse({ status: "ok", postgres: "ok", redis: "ok" }, 200));
+    await expect(checkHealth(okFetch)).resolves.toMatchObject({ ok: true, status: "ok" });
+
+    const failFetch = vi.fn().mockRejectedValue(new Error("offline"));
+    await expect(checkHealth(failFetch)).resolves.toEqual({ ok: false });
+  });
+});
+
+describe("sessionContext helpers", () => {
+  it("extracts only genuine backend context fields without fabricating data", () => {
+    const afterOrder = extractSupportContext(INITIAL_SUPPORT_CONTEXT, {
+      intent: "order",
+      agent: "order_agent",
+      structured_data: { order_id: "ORD-1002", status: "shipped" },
+    });
+    expect(afterOrder.orderId).toBe("ORD-1002");
+    expect(afterOrder.orderStatus).toBe("shipped");
+    expect(afterOrder.customerName).toBeNull();
+
+    const afterAuth = extractSupportContext(afterOrder, {
+      intent: "auth",
+      agent: "auth_agent",
+      structured_data: { customer_name: "Aarav Sharma", mobile_number_masked: "******3210" },
+    });
+    expect(afterAuth.customerName).toBe("Aarav Sharma");
+    expect(afterAuth.customerMobileMasked).toBe("******3210");
+    expect(afterAuth.orderId).toBe("ORD-1002");
+    expect(afterAuth.orderStatus).toBe("shipped");
+  });
+
+  it("classifies message categories accurately", () => {
+    expect(classifyMessageCategory({ status: "requires_auth" })).toEqual({
+      key: "auth",
+      label: "Verification",
+    });
+    expect(classifyMessageCategory({ intent: "complaint", agent: "complaint_agent" })).toEqual({
+      key: "complaint",
+      label: "Complaint",
+    });
+    expect(classifyMessageCategory({ intent: "refund", agent: "refund_agent" })).toEqual({
+      key: "refund",
+      label: "Refund",
+    });
+    expect(classifyMessageCategory({ status: "unclear_audio" })).toEqual({
+      key: "system",
+      label: "System",
+    });
   });
 });

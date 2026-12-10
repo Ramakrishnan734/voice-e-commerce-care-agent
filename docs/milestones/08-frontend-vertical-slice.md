@@ -104,3 +104,41 @@ Depends on M07 (`/voice` endpoint, `VoiceTurnResponse`) and M05 (session API). B
 - **Commit message:** `feat(frontend): add React mic-button call UI and API client`
 - **Tests performed before committing:** `npm test` (5 passed), `npm run build`, backend `pytest` (48 passed, 2 skipped)
 - **Push status:** Pushed to `origin/main`
+
+---
+
+## Frontend Redesign Update — Premium Light Minimal SaaS UI (`2026-12-10`)
+
+### Summary of Redesign
+Transformed the minimal vertical-slice frontend into a commercial Light Minimal SaaS AI Voice Assistant (`VoiceCare — AI Customer Care`) centered around a state-driven animated AI orb (`#F8FAFC` canvas, `#FFFFFF` surfaces, `#5B6EF5` accent, `Inter` typography, `prefers-reduced-motion` support) with zero backend changes and zero new npm dependencies.
+
+### Components Created & Modified
+- **Created:**
+  - `frontend/src/styles/tokens.css` — Light SaaS color palette, typography, shadows, radii, and reduced-motion rules.
+  - `frontend/src/utils/sessionContext.js` — `extractSupportContext()`, `classifyMessageCategory()`, `formatTimestamp()` (strictly surfaces genuine `VoiceTurnResponse` fields).
+  - `frontend/src/components/Header.jsx` — Brand mark (`VoiceCare` / `AI Customer Care`), live backend health dot, and call status pill.
+  - `frontend/src/components/VoiceOrb.jsx` — Multi-layered state-driven orb (`idle`, `listening`, `processing`, `speaking`, `error`, `ended`) synced to real recording, upload, and `audio.onplaying` → `audio.onended` playback events (with guarded Web Audio `AnalyserNode` amplitude pulse).
+  - `frontend/src/components/CallControls.jsx` — `Start Call` / `Start New Call`, circular Mic button, `Cancel` recording, and `End Call`.
+  - `frontend/src/components/SupportContextStrip.jsx` — Compact pills for real verified customer/order/ticket/refund context.
+  - `frontend/src/components/ConversationTranscript.jsx` — Auto-scrolling transcript with semantic badges (`You`, `Verification`, `Order`, `Complaint`, `Refund`, `System`), timestamps, and TTS fallback notice.
+- **Modified:**
+  - `frontend/index.html`, `frontend/src/main.jsx`, `frontend/src/App.jsx`, `frontend/src/App.css`
+  - `frontend/src/api/voiceApi.js` — Added `resolveApiBase()` and `checkHealth()`.
+  - `frontend/src/hooks/useVoiceRecorder.js` — Added `cancel()` and `clearPermissionError()`.
+  - `frontend/src/api/voiceApi.test.js` — Expanded from 6 to 9 unit tests.
+
+### Verification Outcomes
+| Check | Command / Target | Result | Status |
+|---|---|---|---|
+| Frontend unit tests | `cd frontend && npm test` | `9 passed (9)` in `237ms` | Passed |
+| Production build | `cd frontend && npm run build` | Clean Vite bundle (`158.02 kB` JS / `51.17 kB` gzip; `12.45 kB` CSS) | Passed |
+| Production dependency audit | `cd frontend && npm audit --omit=dev` | `found 0 vulnerabilities` | Passed |
+| Backend full regression | `cd backend && .venv/bin/pytest -q` | `81 passed in 4.00s` (`0` skipped) | Passed |
+| Browser visual & call-lifecycle check | `http://127.0.0.1:5173` (Desktop `1280x800` & Mobile `390x844`) | Zero console errors, zero horizontal overflow, verified `Standby -> In Call -> Call Ended -> Start New Call` | Passed |
+| Live 5-scenario voice verification | Live `:8000` (`Whisper -> Groq qwen/qwen3.8-27b -> Postgres/Redis -> ElevenLabs`) | Track `ORD-1002`, Cancel `ORD-1001` via mobile auth resume, Complaint `ORD-1003` (`CMP-1008`), End Call `200`, Refund `REF-5001` auth + escalate, empty audio (`200 unclear_audio`), deleted session (`404`) | Passed |
+
+### Redesign Git Synchronization Record
+- **Branch name:** `main`
+- **Commit hash:** `Pending commit (recorded after commit)`
+- **Commit message:** `feat(frontend): redesign voice assistant with light SaaS UI and animated orb`
+- **Push status:** Pending push

@@ -63,5 +63,22 @@ export function useVoiceRecorder() {
     []
   );
 
-  return { isRecording, permissionError, start, stop };
+  const cancel = useCallback(() => {
+    const recorder = recorderRef.current;
+    chunksRef.current = [];
+    if (recorder && recorder.state !== "inactive") {
+      recorder.onstop = () => {};
+      recorder.stop();
+    }
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    recorderRef.current = null;
+    setIsRecording(false);
+  }, []);
+
+  const clearPermissionError = useCallback(() => {
+    setPermissionError(null);
+  }, []);
+
+  return { isRecording, permissionError, start, stop, cancel, clearPermissionError };
 }

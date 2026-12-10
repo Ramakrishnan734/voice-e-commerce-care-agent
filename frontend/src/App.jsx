@@ -1,51 +1,170 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { base64ToAudioUrl, endSession, sendVoiceTurn, startSession } from "./api/voiceApi.js";
+import {
+  base64ToAudioUrl,
+  checkHealth,
+  endSession,
+  sendVoiceTurn,
+  startSession,
+} from "./api/voiceApi.js";
+import CallControls from "./components/CallControls.jsx";
+import ConversationTranscript from "./components/ConversationTranscript.jsx";
+import Header from "./components/Header.jsx";
+import SupportContextStrip from "./components/SupportContextStrip.jsx";
+import VoiceOrb from "./components/VoiceOrb.jsx";
 import { useVoiceRecorder } from "./hooks/useVoiceRecorder.js";
-
-const STATUS_LABELS = {
-  idle: "Start a call to begin",
-  ready: "Tap the mic and speak",
-  recording: "Listening… tap again to send",
-  processing: "Thinking…",
-  speaking: "Speaking…",
-  error: "Something went wrong",
-};
+import {
+  INITIAL_SUPPORT_CONTEXT,
+  classifyMessageCategory,
+  extractSupportContext,
+  formatTimestamp,
+} from "./utils/sessionContext.js";
 
 export default function App() {
   const [sessionId, setSessionId] = useState(null);
   const [uiState, setUiState] = useState("idle");
+  const [healthStatus, setHealthStatus] = useState("checking");
   const [messages, setMessages] = useState([]);
+  const [supportContext, setSupportContext] = useState(INITIAL_SUPPORT_CONTEXT);
   const [errorMessage, setErrorMessage] = useState("");
   const [lastLatency, setLastLatency] = useState(null);
+  const [audioLevel, setAudioLevel] = useState(0);
+
   const audioRef = useRef(null);
   const audioUrlRef = useRef(null);
-  const { isRecording, permissionError, start, stop } = useVoiceRecorder();
+  const audioCtxRef = useRef(null);
+  const rafRef = useRef(null);
 
-  const releaseAudioUrl = () => {
+  const {
+    isRecording,
+    permissionError,
+    start,
+    stop,
+    cancel,
+    clearPermissionError,
+  } = useVoiceRecorder();
+
+  const stopAudioAnalysis = useCallback(() => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setAudioLevel(0);
+  }, []);
+
+  const releaseAudioUrl = useCallback(() => {
     if (audioUrlRef.current) {
       URL.revokeObjectURL(audioUrlRef.current);
       audioUrlRef.current = null;
     }
-  };
+  }, []);
 
-  useEffect(() => () => releaseAudioUrl(), []);
+  const refreshHealth = useCallback(async () => {
+    const res = await checkHealth();
+    setHealthStatus(res.ok ? "connected" : "offline");
+    return res.ok;
+  }, []);
 
-  const handleStartCall = useCallback(async () => {
-    setErrorMessage("");
+  useEffect(() => {
+    refreshHealth();
+    return () => {
+      stopAudioAnalysis();
+      releaseAudioUrl();
+    };
+  }, [refreshHealth, stopAudioAnalysis, releaseAudioUrl]);
+
+  const startAudioAnalysis = useCallback((audio) => {
     try {
-      const session = await startSession();
-      setSessionId(session.session_id);
-      setMessages([]);
-      setLastLatency(null);
-      setUiState("ready");
-    } catch (err) {
-      setErrorMessage(err.message || "Could not start the call.");
-      setUiState("error");
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaElementSource(audio);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 1) sum += data[i];
+        const avg = data.length ? sum / (data.length * 255) : 0;
+        setAudioLevel(Math.min(1, avg * 2.2));
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    } catch {
+      /* Graceful fallback: CSS speaking animation runs without Web Audio analyser */
     }
   }, []);
 
+  const playResponse = useCallback(
+    (turn) => {
+      if (!turn.audio_base64 || turn.tts_fallback) return Promise.resolve();
+      releaseAudioUrl();
+      stopAudioAnalysis();
+
+      audioUrlRef.current = base64ToAudioUrl(turn.audio_base64, turn.audio_mime_type);
+      const audio = new Audio(audioUrlRef.current);
+      audioRef.current = audio;
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          stopAudioAnalysis();
+          releaseAudioUrl();
+          resolve();
+        };
+
+        audio.onplaying = () => {
+          setUiState("speaking");
+          startAudioAnalysis(audio);
+        };
+        audio.onended = finish;
+        audio.onerror = finish;
+        audio.play().catch(finish);
+      });
+    },
+    [releaseAudioUrl, startAudioAnalysis, stopAudioAnalysis]
+  );
+
+  const handleStartCall = useCallback(async () => {
+    setErrorMessage("");
+    clearPermissionError();
+    try {
+      const session = await startSession();
+      setSessionId(session.session_id);
+      setHealthStatus("connected");
+      setSupportContext(INITIAL_SUPPORT_CONTEXT);
+      setMessages([
+        {
+          role: "system",
+          text: "Call started",
+          timestamp: formatTimestamp(),
+        },
+      ]);
+      setLastLatency(null);
+      setUiState("idle");
+    } catch (err) {
+      setHealthStatus("offline");
+      setErrorMessage(err.message || "Could not start the call.");
+      setUiState("error");
+    }
+  }, [clearPermissionError]);
+
   const handleEndCall = useCallback(async () => {
+    if (isRecording) cancel();
     audioRef.current?.pause();
+    stopAudioAnalysis();
+    releaseAudioUrl();
+
     if (sessionId) {
       try {
         await endSession(sessionId);
@@ -53,22 +172,27 @@ export default function App() {
         /* best-effort cleanup */
       }
     }
-    setSessionId(null);
-    setUiState("idle");
-  }, [sessionId]);
 
-  const playResponse = useCallback((turn) => {
-    if (!turn.audio_base64 || turn.tts_fallback) return Promise.resolve();
-    releaseAudioUrl();
-    audioUrlRef.current = base64ToAudioUrl(turn.audio_base64, turn.audio_mime_type);
-    const audio = new Audio(audioUrlRef.current);
-    audioRef.current = audio;
-    return new Promise((resolve) => {
-      audio.onended = resolve;
-      audio.onerror = resolve;
-      audio.play().catch(resolve);
-    });
-  }, []);
+    setSessionId(null);
+    setMessages((prev) => [
+      ...prev,
+      { role: "system", text: "Call ended", timestamp: formatTimestamp() },
+    ]);
+    setUiState("ended");
+  }, [isRecording, cancel, stopAudioAnalysis, releaseAudioUrl, sessionId]);
+
+  const handleCancelRecording = useCallback(() => {
+    cancel();
+    setErrorMessage("");
+    setUiState("idle");
+  }, [cancel]);
+
+  const handleRetry = useCallback(async () => {
+    setErrorMessage("");
+    clearPermissionError();
+    await refreshHealth();
+    setUiState("idle");
+  }, [clearPermissionError, refreshHealth]);
 
   const handleMicClick = useCallback(async () => {
     if (uiState === "processing" || uiState === "speaking" || !sessionId) return;
@@ -77,7 +201,7 @@ export default function App() {
       const started = await start();
       if (started) {
         setErrorMessage("");
-        setUiState("recording");
+        setUiState("listening");
       } else {
         setUiState("error");
       }
@@ -86,37 +210,52 @@ export default function App() {
 
     const blob = await stop();
     if (!blob || blob.size === 0) {
-      setErrorMessage("No audio was captured. Please try again.");
-      setUiState("ready");
+      setErrorMessage("No audio was captured. Please tap the mic and try speaking again.");
+      setUiState("error");
       return;
     }
 
     setUiState("processing");
     try {
       const turn = await sendVoiceTurn(sessionId, blob);
+      const now = formatTimestamp();
+      const category = classifyMessageCategory(turn);
+
       setLastLatency(turn.latency_ms?.total_ms ?? null);
+      setSupportContext((prev) => extractSupportContext(prev, turn));
       setMessages((prev) => [
         ...prev,
-        ...(turn.transcript ? [{ role: "user", text: turn.transcript }] : []),
-        { role: "assistant", text: turn.response_text, fallback: turn.tts_fallback, status: turn.status },
+        ...(turn.transcript ? [{ role: "user", text: turn.transcript, timestamp: now }] : []),
+        {
+          role: "assistant",
+          text: turn.response_text,
+          fallback: turn.tts_fallback,
+          status: turn.status,
+          category: category.key,
+          categoryLabel: category.label,
+          timestamp: now,
+        },
       ]);
 
       if (turn.audio_base64 && !turn.tts_fallback) {
-        setUiState("speaking");
         await playResponse(turn);
       }
 
       if (turn.session_ended) {
         setSessionId(null);
-        setUiState("idle");
+        setMessages((prev) => [
+          ...prev,
+          { role: "system", text: "Call ended", timestamp: formatTimestamp() },
+        ]);
+        setUiState("ended");
       } else {
-        setUiState("ready");
+        setUiState("idle");
       }
     } catch (err) {
       if (err.status === 404) {
         setSessionId(null);
-        setErrorMessage("The call session has ended. Please start a new call.");
-        setUiState("idle");
+        setErrorMessage("This call session has expired. Please start a new call.");
+        setUiState("error");
       } else {
         setErrorMessage(err.message || "Could not process your request.");
         setUiState("error");
@@ -124,55 +263,38 @@ export default function App() {
     }
   }, [uiState, sessionId, isRecording, start, stop, playResponse]);
 
-  const label = STATUS_LABELS[uiState];
-  const micDisabled = !sessionId || uiState === "processing" || uiState === "speaking";
+  const activeError = errorMessage || permissionError || "";
 
   return (
-    <main className="app">
-      <h1>Voice Customer Care</h1>
-      <p className={`status status-${uiState}`} role="status">
-        {label}
-      </p>
+    <div className="vc-shell">
+      <Header healthStatus={healthStatus} callState={uiState} hasSession={Boolean(sessionId)} />
 
-      <div className="controls">
-        {!sessionId ? (
-          <button className="btn primary" onClick={handleStartCall}>
-            Start Call
-          </button>
-        ) : (
-          <>
-            <button
-              className={`mic ${isRecording ? "recording" : ""}`}
-              onClick={handleMicClick}
-              disabled={micDisabled}
-              aria-label={isRecording ? "Stop and send" : "Start speaking"}
-            >
-              {isRecording ? "■" : "🎤"}
-            </button>
-            <button className="btn danger" onClick={handleEndCall}>
-              End Call
-            </button>
-          </>
-        )}
-      </div>
+      <main className="vc-main">
+        <div className="vc-voice-column">
+          <VoiceOrb
+            state={uiState}
+            hasSession={Boolean(sessionId)}
+            audioLevel={audioLevel}
+            errorMessage={activeError}
+            onRetry={handleRetry}
+          />
 
-      {(errorMessage || permissionError) && (
-        <p className="error" role="alert">
-          {errorMessage || permissionError}
-        </p>
-      )}
+          <CallControls
+            hasSession={Boolean(sessionId)}
+            isEnded={uiState === "ended"}
+            isRecording={isRecording}
+            isBusy={uiState === "processing" || uiState === "speaking"}
+            onStartCall={handleStartCall}
+            onMicClick={handleMicClick}
+            onCancelRecording={handleCancelRecording}
+            onEndCall={handleEndCall}
+          />
 
-      <section className="transcript" aria-label="Conversation">
-        {messages.map((m, i) => (
-          <div key={i} className={`bubble ${m.role}`}>
-            <span className="who">{m.role === "user" ? "You" : "Agent"}</span>
-            <p>{m.text}</p>
-            {m.fallback && <small>Audio unavailable — showing text only.</small>}
-          </div>
-        ))}
-      </section>
+          <SupportContextStrip context={supportContext} />
+        </div>
 
-      {lastLatency !== null && <footer className="latency">Last response: {Math.round(lastLatency)} ms</footer>}
-    </main>
+        <ConversationTranscript messages={messages} lastLatencyMs={lastLatency} />
+      </main>
+    </div>
   );
 }

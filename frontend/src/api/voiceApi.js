@@ -1,9 +1,24 @@
-export function resolveApiV1(baseUrl = import.meta.env?.VITE_API_BASE_URL) {
-  const normalized = (baseUrl ?? "http://127.0.0.1:8000").replace(/\/$/, "");
-  return `${normalized}/api/v1`;
+export function resolveApiBase(baseUrl = import.meta.env?.VITE_API_BASE_URL) {
+  return (baseUrl ?? "http://127.0.0.1:8000").replace(/\/$/, "");
 }
 
+export function resolveApiV1(baseUrl = import.meta.env?.VITE_API_BASE_URL) {
+  return `${resolveApiBase(baseUrl)}/api/v1`;
+}
+
+const API_BASE = resolveApiBase();
 const API_V1 = resolveApiV1();
+
+export async function checkHealth(fetchImpl = fetch) {
+  try {
+    const response = await fetchImpl(`${API_BASE}/health`);
+    if (!response.ok) return { ok: false };
+    const data = await response.json();
+    return { ok: data?.status === "ok", ...data };
+  } catch {
+    return { ok: false };
+  }
+}
 
 async function parseError(response) {
   let detail = `Request failed (${response.status})`;
