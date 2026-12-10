@@ -113,7 +113,7 @@ End-to-end architecture verified in code, tests, and `README.md`.
 ## Git Synchronization Record
 
 - **Branch name:** `main`
-- **Commit hash:** `pending`
+- **Commit hash:** `2e50ac8`
 - **Commit message:** `docs: complete milestone 14 README, final validation, and project handoff`
 - **Files included:** `README.md`, `docs/milestones/14-final-validation.md`, `docs/PROJECT_STATUS.md`
 - **Tests performed before committing:** backend `pytest -q` (`79 passed, 2 skipped`), frontend `npm test` (`6 passed`), `npm run build`, `npm audit --omit=dev`, secret & `git ls-files` scan
