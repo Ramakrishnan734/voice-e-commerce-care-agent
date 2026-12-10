@@ -84,7 +84,7 @@ curl -X DELETE http://127.0.0.1:8000/api/v1/sessions/550e8400-e29b-41d4-a716-446
 Accepts a complete spoken audio clip (`multipart/form-data`, field name `audio`), transcribes via Groq Whisper (`whisper-large-v3-turbo`), routes via LangGraph + Groq LLM to the appropriate stateless sub-agent (`auth`, `order`, `complaint`, `refund`), updates Redis session state (single writer), synthesizes speech via ElevenLabs (`eleven_flash_v2_5`), and returns a `VoiceTurnResponse` JSON envelope.
 
 - **Accepted Audio MIME Types:** `audio/webm`, `audio/wav`, `audio/mpeg`, `audio/mp4`, `audio/ogg`, `audio/flac` (codec parameters like `;codecs=opus` are accepted).
-- **Audio Size Bounds:** `1 KB` (`1024` bytes) – `10 MB` (`10485760` bytes).
+- **Audio Size Bounds:** `1 KB` (`1024` bytes) – `10 MB` (`10485760` bytes), enforced with bounded reads (`audio.read(max_audio_bytes + 1)`) so oversized uploads do not buffer unboundedly in RAM.
 
 #### Response Schema (`VoiceTurnResponse` — 200 OK)
 
@@ -130,7 +130,7 @@ Verifies a typed 6-digit verification code entered in the UI keypad (spoken OTPs
     "otp": "004912"
   }
   ```
-  *`otp` must be a 6-character digit string (`^\d{6}$`) so leading zeros are preserved.*
+  *`otp` must be a 6-character ASCII digit string (`^[0-9]{6}$`) so leading zeros are preserved and non-ASCII Unicode numerals are rejected with HTTP `422`.*
 - **200 OK:** Returns a full `VoiceTurnResponse` (`transcript` is always `""`; `audio_base64` contains TTS for the verification/resumed action).
 - **404 Not Found:** Session not found.
 - **409 Conflict:** Session lock contention timeout.

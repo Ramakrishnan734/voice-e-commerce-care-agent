@@ -2,22 +2,27 @@
 
 A voice-first customer support system in the style of Amazon or Flipkart care, with **no IVR menu trees and no hold queue**. The customer speaks into a browser microphone, Groq Whisper transcribes the clip, a LangGraph + Groq LLM orchestrator routes the request to a stateless domain sub-agent backed by PostgreSQL, sensitive actions are protected by **backend-enforced typed 6-digit OTP verification**, and ElevenLabs speaks the response back while driving a state-reactive Light Minimal SaaS AI voice orb.
 
-```text
-Mic -> React (VoiceCare Light SaaS UI + 6-Digit OTP Keypad)
-    -> FastAPI REST (/voice, /auth/otp/verify, /auth/otp/resend)
-    -> Groq Whisper STT (whisper-large-v3-turbo)
-    -> LangGraph Orchestrator + Groq LLM (qwen/qwen3.8-27b)
-         ^                    |
-         +---- Redis ---------+   (orchestrator is the sole Redis writer; session mutex + HMAC rate limits)
-                              v
-       Stateless Sub-Agents: {Auth | Order | Complaint | Refund} -> PostgreSQL (row-locked business rules)
-                              |
-                              v
-       ElevenLabs TTS (eleven_flash_v2_5) -> JSON VoiceTurnResponse (audio_base64) -> Browser Speaker
+## Why VoiceCare? (Problem & Solution)
+
+- **The Problem:** Traditional phone support traps customers in rigid IVR menus (*"Press 1 for orders, press 2 for refunds..."*), while naive LLM chatbots cannot safely execute real account mutations—they hallucinate data, fail under concurrent writes, or expose credentials if users are asked to speak OTP codes aloud.
+- **The Solution:** VoiceCare combines natural spoken interaction with **deterministic backend enforcement**. Groq LLM handles intent classification and pronoun resolution (*"Cancel it"*, *"Escalate it"*), while FastAPI, LangGraph, Redis, and PostgreSQL enforce typed 6-digit HMAC OTP verification, anti-enumeration decoys, IDOR ownership checks, and row-locked transactions.
+
+```mermaid
+flowchart LR
+    User["Customer Mic & Speaker"] <--> React["React 18 UI (VoiceOrb + 6-Digit OTP Keypad)"]
+    React <--> API["FastAPI REST API (/voice, /auth/otp/verify, /resend)"]
+    API --> STT["Groq Whisper STT (whisper-large-v3-turbo)"]
+    STT --> Orch["LangGraph + Groq LLM (qwen/qwen3.8-27b - Single Redis Writer)"]
+    API -.->|"Typed 6-Digit OTP"| Orch
+    Orch <--> Redis[("Redis 7 (Sessions, Mutex, Rate Limits)")]
+    Orch --> Agents["Stateless Sub-Agents (Auth, Order, Complaint, Refund)"]
+    Agents <--> PG[("PostgreSQL 16 (Row-Locked Transactions)")]
+    Orch --> TTS["ElevenLabs TTS (eleven_flash_v2_5 + Fallback)"]
+    TTS --> React
 ```
 
 > [!NOTE]
-> **Project Status:** All **17 / 17** engineering milestones and the **5-Phase Comprehensive QA Audit** (`167/171` passed, `0` failed, `4` honestly blocked) are implemented and locally verified (`111/111` backend tests, `24/24` frontend tests, live Groq/ElevenLabs voice+OTP E2E, controlled `20`-user concurrency benchmark, and local 4-container Docker Compose verification). **Cloud deployment on AWS EC2 and live Twilio SMS delivery have not been executed yet.**
+> **Project Status:** All **17 / 17** engineering milestones and the **5-Phase Comprehensive QA Audit** (`167/171` passed, `0` failed, `4` honestly blocked) are implemented and locally verified (`111/111` backend tests, `24/24` frontend tests, live Groq/ElevenLabs voice+OTP E2E, controlled local `20`-user concurrency benchmark with mocked external APIs, and local 4-container Docker Compose verification). **Cloud deployment on AWS EC2, public HTTPS/TLS, and live Twilio SMS delivery have not been executed yet.**
 
 ---
 
@@ -208,14 +213,20 @@ frontend/src/
   utils/            otpHelpers.js, sessionContext.js
   components/       Header.jsx, VoiceOrb.jsx, CallControls.jsx, OtpVerificationCard.jsx,
                     SupportContextStrip.jsx, ConversationTranscript.jsx
-docs/               architecture analysis & finalization, roadmap, API reference, DB schema,
-                    AWS EC2 runbook, PROJECT_STATUS.md, and milestones/01..17
+docs/               architecture analysis & finalization, ARCHITECTURE_EXPLAINED.md,
+                    PORTFOLIO_DEMO_GUIDE.md, INTERVIEW_PREPARATION.md, PORTFOLIO_READINESS_REPORT.md,
+                    API_REFERENCE.md, DATABASE_SCHEMA.md, DEPLOYMENT_AWS_EC2.md,
+                    QA_TEST_REPORT.md, PROJECT_STATUS.md, and milestones/01..17
 ```
 
 ---
 
 ## Documentation
 
+- [Architecture Explained & Mermaid Diagrams](docs/ARCHITECTURE_EXPLAINED.md)
+- [5–7 Minute Portfolio Demo Guide](docs/PORTFOLIO_DEMO_GUIDE.md)
+- [Technical Interview Preparation Guide](docs/INTERVIEW_PREPARATION.md)
+- [Portfolio Readiness Report & Resume Copy](docs/PORTFOLIO_READINESS_REPORT.md)
 - [Project Status & 17-Milestone Tracker](docs/PROJECT_STATUS.md)
 - [Architecture Analysis (Phase 1)](docs/01-project-analysis.md) & [Architecture Finalization (Gaps 1–9)](docs/02-architecture-finalization.md)
 - [Implementation Roadmap](docs/03-implementation-roadmap.md)

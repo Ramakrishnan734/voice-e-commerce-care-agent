@@ -97,9 +97,9 @@ erDiagram
 |---|---|---|
 | **Auth** | Typed-only 6-digit HMAC-SHA256 OTP sent only to `is_phone_verified = TRUE` customers; strict anti-enumeration decoys for unregistered/unverified numbers; `otp_pending_guard` blocks spoken OTPs; 180s expiry, single-use consumption, 3-attempt lockout, 30s cooldown, max 2 resends, cross-session Redis rate limits, masked logs (`******3210`) | `CustomerRepository` + `AuthAgent` + `OrchestratorGraph` + `RedisSessionStore` |
 | **Order Track** | Explicit `order_id` allowed read-only without auth, with `tracking_number` and `payment_status` stripped on the backend until `auth_method == "otp_verified"`; personal listing requires OTP auth + ownership | `OrchestratorNodes` + `OrderAgent` |
-| **Order Cancel** | Allowed only if `status IN ('placed', 'confirmed', 'packed')`; locks row (`FOR UPDATE`); atomically inserts `pending` `REF-XXXX` refund if `payment_status == 'paid'` | `OrderRepository.cancel_order()` |
+| **Order Cancel** | Allowed only if `status IN ('placed', 'confirmed', 'packed')`; locks order row (`FOR UPDATE`); atomically acquires transaction-scoped `pg_advisory_xact_lock(982451653)` and inserts `pending` `REF-XXXX` refund if `payment_status == 'paid'` | `OrderRepository.cancel_order()` |
 | **Order Return** | Allowed only if `status == 'delivered'` AND `NOW() <= delivered_at + return_window_days` | `OrderRepository.request_return()` |
-| **Complaint Raise** | Requires authenticated owner of order; blocks duplicate active (`open`/`in_review`) complaint on `(order_id, issue_type)`; allocates `CMP-XXXX` via `complaint_ticket_seq` | `ComplaintRepository.create_complaint()` |
+| **Complaint Raise** | Requires authenticated owner of order; locks parent `orders` row (`FOR UPDATE`) to serialize concurrent duplicate checks; blocks duplicate active (`open`/`in_review`) complaint on `(order_id, issue_type)`; allocates `CMP-XXXX` via `complaint_ticket_seq` | `ComplaintRepository.create_complaint()` |
 | **Refund Escalate** | Requires `status IN ('pending', 'processing', 'failed')`, `is_escalated == FALSE`, and SLA breach (`today > expected_by` OR `status == 'failed'` OR pending >= 3 days) | `RefundRepository.escalate_refund()` |
 
 ---
