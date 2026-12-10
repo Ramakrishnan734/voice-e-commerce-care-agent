@@ -89,6 +89,34 @@ class CustomerRepository:
             )
             return customer
 
+    async def get_verified_by_mobile(self, mobile_number: str) -> Optional[Customer]:
+        """Look up a registered customer whose mobile number is explicitly verified."""
+        normalized = normalize_mobile_number(mobile_number)
+        if normalized is None:
+            return None
+
+        async with self._session_factory() as session:
+            result = await session.execute(
+                select(Customer).where(
+                    Customer.mobile_number == normalized,
+                    Customer.is_phone_verified.is_(True),
+                )
+            )
+            customer = result.scalar_one_or_none()
+            logger.info(
+                "Verified customer lookup by mobile",
+                extra={
+                    "event": "db.query",
+                    "data": {
+                        "table": "customers",
+                        "action": "get_verified_by_mobile",
+                        "mobile_masked": mask_mobile_number(normalized),
+                        "found": customer is not None,
+                    },
+                },
+            )
+            return customer
+
     async def get_by_id(self, customer_id: int) -> Optional[Customer]:
         """Look up a registered customer by primary key ID."""
         async with self._session_factory() as session:

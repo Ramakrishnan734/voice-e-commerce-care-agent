@@ -1,9 +1,13 @@
 """Standardized Pydantic v2 I/O contracts and ABC for all stateless sub-agents."""
 
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
+
+AuthStage = Literal["unauthenticated", "otp_pending", "verified", "locked"]
+AuthMethod = Literal["none", "otp_verified"]
 
 
 class ExtractedEntities(BaseModel):
@@ -17,13 +21,48 @@ class ExtractedEntities(BaseModel):
     ticket_id: Optional[str] = None
 
 
+class OTPChallengeSnapshot(BaseModel):
+    """Read-only hashed OTP challenge snapshot passed from orchestrator to stateless AuthAgent."""
+
+    pending_customer_id: Optional[int] = None
+    pending_customer_name: Optional[str] = None
+    pending_mobile_masked: Optional[str] = None
+    mobile_hmac: Optional[str] = None
+    otp_hash: str
+    otp_salt: str
+    is_decoy: bool = False
+    expires_at: datetime
+    sent_at: datetime
+    verify_attempts: int = 0
+    resend_count: int = 0
+
+
 class AuthContext(BaseModel):
     """Read-only authentication snapshot passed from orchestrator to sub-agents."""
 
     is_authenticated: bool = False
+    auth_stage: AuthStage = "unauthenticated"
+    auth_method: AuthMethod = "none"
     customer_id: Optional[int] = None
     customer_name: Optional[str] = None
+    mobile_number_masked: Optional[str] = None
+    authenticated_at: Optional[datetime] = None
+    auth_expires_at: Optional[datetime] = None
     failed_attempts: int = 0
+    otp_challenge: Optional[OTPChallengeSnapshot] = None
+
+    def is_otp_verified(self, now: Optional[datetime] = None) -> bool:
+        """Return True only when session has an active, unexpired OTP-verified identity."""
+        if (
+            not self.is_authenticated
+            or self.auth_method != "otp_verified"
+            or self.customer_id is None
+        ):
+            return False
+        if self.auth_expires_at is None:
+            return False
+        current = now or datetime.now(timezone.utc)
+        return current < self.auth_expires_at
 
 
 class ConversationTurn(BaseModel):
@@ -46,11 +85,17 @@ class AuthUpdate(BaseModel):
     """Authentication state update requested by AuthAgent for orchestrator persistence."""
 
     is_authenticated: bool
+    auth_stage: Optional[AuthStage] = None
+    auth_method: Optional[AuthMethod] = None
     customer_id: Optional[int] = None
     customer_name: Optional[str] = None
     mobile_number: Optional[str] = None
     mobile_number_masked: Optional[str] = None
+    authenticated_at: Optional[datetime] = None
+    auth_expires_at: Optional[datetime] = None
     failed_attempts: int = 0
+    otp_challenge: Optional[OTPChallengeSnapshot] = None
+    clear_otp_challenge: bool = False
 
 
 class ContextUpdates(BaseModel):

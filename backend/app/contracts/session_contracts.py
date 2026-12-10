@@ -7,8 +7,11 @@ from pydantic import BaseModel, Field
 
 from app.contracts.agent_contracts import (
     AuthContext,
+    AuthMethod,
+    AuthStage,
     ConversationContextSnapshot,
     ConversationTurn,
+    OTPChallengeSnapshot,
 )
 
 
@@ -16,15 +19,52 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class OTPChallengeState(BaseModel):
+    """Hashed ephemeral OTP challenge stored inside Redis SessionState (never plaintext OTP)."""
+
+    pending_customer_id: Optional[int] = None
+    pending_customer_name: Optional[str] = None
+    pending_mobile_masked: Optional[str] = None
+    mobile_hmac: Optional[str] = None
+    otp_hash: str
+    otp_salt: str
+    is_decoy: bool = False
+    expires_at: datetime
+    sent_at: datetime
+    verify_attempts: int = 0
+    resend_count: int = 0
+
+    def to_snapshot(self) -> OTPChallengeSnapshot:
+        """Create a read-only `OTPChallengeSnapshot` for sub-agent execution."""
+        return OTPChallengeSnapshot(**self.model_dump())
+
+
 class SessionAuthState(BaseModel):
-    """Authentication slice persisted inside Redis SessionState."""
+    """Authentication slice persisted inside Redis SessionState (no plaintext mobile/OTP)."""
 
     is_authenticated: bool = False
+    auth_stage: AuthStage = "unauthenticated"
+    auth_method: AuthMethod = "none"
     customer_id: Optional[int] = None
     customer_name: Optional[str] = None
-    mobile_number: Optional[str] = None
     mobile_number_masked: Optional[str] = None
+    authenticated_at: Optional[datetime] = None
+    auth_expires_at: Optional[datetime] = None
     failed_attempts: int = 0
+    otp_challenge: Optional[OTPChallengeState] = None
+
+    def is_valid_otp_session(self, now: Optional[datetime] = None) -> bool:
+        """Return True strictly when session is OTP-verified and auth window has not expired."""
+        if (
+            not self.is_authenticated
+            or self.auth_method != "otp_verified"
+            or self.customer_id is None
+        ):
+            return False
+        if self.auth_expires_at is None:
+            return False
+        current = now or _utc_now()
+        return current < self.auth_expires_at
 
 
 class SessionContextState(BaseModel):
@@ -75,9 +115,17 @@ class SessionState(BaseModel):
         """Project a read-only AuthContext snapshot for sub-agent execution."""
         return AuthContext(
             is_authenticated=self.auth.is_authenticated,
+            auth_stage=self.auth.auth_stage,
+            auth_method=self.auth.auth_method,
             customer_id=self.auth.customer_id,
             customer_name=self.auth.customer_name,
+            mobile_number_masked=self.auth.mobile_number_masked,
+            authenticated_at=self.auth.authenticated_at,
+            auth_expires_at=self.auth.auth_expires_at,
             failed_attempts=self.auth.failed_attempts,
+            otp_challenge=self.auth.otp_challenge.to_snapshot()
+            if self.auth.otp_challenge is not None
+            else None,
         )
 
     def to_conversation_snapshot(self) -> ConversationContextSnapshot:

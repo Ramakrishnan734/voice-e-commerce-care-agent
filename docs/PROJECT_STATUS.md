@@ -17,20 +17,20 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **Completed & Live-Verified — All 14 Milestones Delivered (`100.00%`)**
+- **Current Overall Status:** **In Progress — OTP Security Upgrade (Milestone 15 Complete; Ready for Milestone 16)**
 - **Last Updated:** `2026-12-10`
 
 ---
 
 ## B. Overall Progress
 
-- **Total Applicable Milestones:** `14`
-- **Completed:** `14`
+- **Total Applicable Milestones:** `17` *(Milestones 15–17 appended for approved OTP security upgrade without renumbering 01–14)*
+- **Completed:** `15`
 - **In Progress:** `0`
 - **Partially Completed:** `0` *(tracked separately; not counted as Completed)*
 - **Blocked:** `0`
-- **Pending:** `0`
-- **Progress Percentage:** `(14 / 14) × 100 = 100.00%`
+- **Pending:** `2`
+- **Progress Percentage:** `(15 / 17) × 100 = 88.24%`
 - **Calculation Method:** `(Number of Completed milestones / Total applicable milestones) × 100`
 
 ---
@@ -53,13 +53,16 @@
 | 12 | End-to-End Testing & Hardening | Completed | [12-end-to-end-testing.md](milestones/12-end-to-end-testing.md) | Orchestrator & frontend hardening, 9 full E2E scenarios, `API_REFERENCE.md`, `DATABASE_SCHEMA.md`; backend `79 passed, 2 skipped`, frontend `6 passed`, `0` prod npm vulnerabilities |
 | 13 | Dockerization & AWS EC2 Deployment | Completed | [13-docker-and-deployment.md](milestones/13-docker-and-deployment.md) | `backend/Dockerfile` (`uv`, non-root `appuser`), `frontend/Dockerfile` + `nginx.conf`, `docker-compose.yml`, `DEPLOYMENT_AWS_EC2.md`; `compose config`, `frontend` build & `nginx -t` passed (live `backend` build deferred due to local PyPI throttling) |
 | 14 | Final Validation & Portfolio Handoff | Completed | [14-final-validation.md](milestones/14-final-validation.md) | Portfolio `README.md`, `81 passed, 0 skipped` backend tests (incl. live STT/TTS), `6 passed` frontend, `1,464 ms` live E2E turn, user-verified browser voice calls, clean secret audit (`100.00%`) |
+| 15 | OTP Authentication Backend Foundation | Completed | [15-otp-auth-foundation.md](milestones/15-otp-auth-foundation.md) | `customers.is_phone_verified`, OTP HMAC crypto + `Mock`/`Twilio` delivery with prod guard, log redaction, plaintext-free Redis `SessionAuthState`, session mutex & HMAC rate limits (`89 passed, 0 skipped`) |
+| 16 | Backend OTP Auth Flow, Endpoints & Authz Enforcement | Pending | [16-otp-backend-flow.md](milestones/16-otp-backend-flow.md) | Not started |
+| 17 | React 6-Digit OTP Keypad UI & Full E2E Verification | Pending | [17-otp-frontend-and-e2e.md](milestones/17-otp-frontend-and-e2e.md) | Not started |
 
 ---
 
 ## D. Current Development Position
 
-- **Current Phase:** Phase 5 — Final Validation & Portfolio Handoff (Completed)
-- **Current Milestone:** `14 — Final Validation & Portfolio Handoff` (Completed)
+- **Current Phase:** Post-MVP Security Upgrade — OTP Authentication (Milestones 15–17)
+- **Current Milestone:** `15 — OTP Authentication Backend Foundation` (Completed)
 - **Already Implemented:**
   - Monorepo initialized at `/Users/rk/Desktop/voice-ecommerce-care-agent` with `git init -b main`, `.gitignore`, and `origin` remote configured (`main` pushed).
   - Phase 1–3 documentation (`00-original-system-design.md`, `01-project-analysis.md`, `02-architecture-finalization.md`, `03-implementation-roadmap.md`, `PROJECT_STATUS.md`, and Milestone 01–09 records).
@@ -75,8 +78,9 @@
   - E2E Testing & Hardening (`backend/tests/test_e2e_scenarios.py`, `docs/API_REFERENCE.md`, `docs/DATABASE_SCHEMA.md`): 9 full-stack REST scenarios, orchestrator exception/default hardening, same-origin frontend proxy fix (`79 passed, 2 skipped` backend; `6 passed` frontend; `0` prod npm vulnerabilities).
   - Dockerization & EC2 (`backend/Dockerfile`, `frontend/Dockerfile`, `frontend/nginx.conf`, `docker-compose.yml`, `docs/DEPLOYMENT_AWS_EC2.md`): `docker compose config`, `frontend` image build, and `nginx -t` verified.
   - Final Validation & Handoff (`README.md`, `docs/milestones/14-final-validation.md`): portfolio README, `81 passed, 0 skipped` live-API regression, `1,464 ms` live E2E voice turn, user-verified browser mic-to-speaker calls, clean secret scan.
+  - OTP Authentication Foundation (`backend/app/services/otp/`, `customers.is_phone_verified`, `RedisSessionStore` locks/rate-limits, OTP log redaction): `8/8` M15 tests + `81/81` existing tests passing (`89 passed, 0 skipped`).
 - **Remaining in Current Milestone:** None.
-- **Immediate Next Action:** Optional AWS EC2 deployment (`docs/DEPLOYMENT_AWS_EC2.md`), independent code/security review, or interview preparation.
+- **Immediate Next Action:** Implement **Milestone 16: Backend OTP Auth Flow, Endpoints & Authorization Enforcement**.
 
 ---
 
@@ -96,6 +100,7 @@
 - **Milestone 12 — End-to-End Testing & Hardening ([12-end-to-end-testing.md](milestones/12-end-to-end-testing.md)):** Hardened orchestrator defaults/exception recovery and frontend same-origin URL handling; added 9-scenario E2E suite, `API_REFERENCE.md`, and `DATABASE_SCHEMA.md` (`79 passed, 2 skipped` backend; `6 passed` frontend; `0` prod npm vulnerabilities).
 - **Milestone 13 — Dockerization & AWS EC2 Deployment ([13-docker-and-deployment.md](milestones/13-docker-and-deployment.md)):** Added production `Dockerfile`s, `nginx.conf`, `docker-compose.yml`, and `DEPLOYMENT_AWS_EC2.md`; verified `docker compose config`, `frontend` image build, and `nginx -t`.
 - **Milestone 14 — Final Validation & Portfolio Handoff ([14-final-validation.md](milestones/14-final-validation.md)):** Authored portfolio `README.md`, resolved live ElevenLabs free-tier voice (`9736581`) and Groq active LLM `qwen/qwen3.8-27b` (`95d8198`), verified `81 passed, 0 skipped` backend tests + `1,464 ms` live E2E voice turn + user-verified browser calls, completed secret audit, and finalized project status (`100.00%`).
+- **Milestone 15 — OTP Authentication Backend Foundation ([15-otp-auth-foundation.md](milestones/15-otp-auth-foundation.md)):** Implemented `customers.is_phone_verified`, CSPRNG + HMAC-SHA256 OTP crypto, swappable `Mock`/`Twilio` delivery service with fail-fast production guard, OTP log redaction, plaintext-free Redis `SessionAuthState`, per-session Redis mutex, and cross-session HMAC rate-limit counters (`89 passed, 0 skipped`).
 
 ---
 
@@ -145,7 +150,7 @@
   ```bash
   cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
   ```
-- **4. Run test suites:** backend `81 passed, 0 skipped` (with `.env` API keys); frontend `9 passed`:
+- **4. Run test suites:** backend `89 passed, 0 skipped` (with `.env` API keys); frontend `9 passed`:
   ```bash
   cd backend && .venv/bin/pytest -v
   cd frontend && npm install && npm test
@@ -170,5 +175,6 @@
 
 ## J. Next Steps
 
-1. Follow [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) when deploying to AWS EC2.
-2. Optionally run an independent code & security review or campus-placement interview walkthrough.
+1. Implement **Milestone 16: Backend OTP Auth Flow, Endpoints & Authorization Enforcement**.
+2. Implement **Milestone 17: React 6-Digit OTP Keypad UI & Full E2E Verification**.
+3. Follow [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) when deploying to AWS EC2.

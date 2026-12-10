@@ -28,6 +28,7 @@ from app.repositories import (
     OrderRepository,
     RefundRepository,
 )
+from app.services.otp import create_otp_delivery_service
 from app.services.redis_client import close_redis_client, create_redis_client
 from app.services.session_store import RedisSessionStore
 from app.services.stt import create_stt_service
@@ -43,6 +44,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         configure_logging(app_settings.log_level)
+        app_settings.validate_security_config()
+        otp_delivery_service = create_otp_delivery_service(app_settings)
         engine, session_factory = create_engine_and_session_factory(app_settings.database_url)
         redis_client = create_redis_client(app_settings.redis_url)
         session_store = RedisSessionStore(
@@ -93,6 +96,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fastapi_app.state.orchestrator = orchestrator
         fastapi_app.state.stt_service = stt_service
         fastapi_app.state.tts_service = tts_service
+        fastapi_app.state.otp_delivery_service = otp_delivery_service
 
         logger.info(
             "FastAPI application started",

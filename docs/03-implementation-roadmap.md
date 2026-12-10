@@ -26,6 +26,9 @@ Per **Architectural Principle 4.6 (Vertical-Slice-First Development)**, the firs
 | 12 | End-to-End Testing & Hardening | QA & Hardening | `docs/milestones/12-end-to-end-testing.md` |
 | 13 | Dockerization & AWS EC2 Deployment | DevOps | `docs/milestones/13-docker-and-deployment.md` |
 | 14 | Final Validation & Portfolio Handoff | Handoff | `docs/milestones/14-final-validation.md` |
+| 15 | OTP Authentication Backend Foundation | Security Upgrade | `docs/milestones/15-otp-auth-foundation.md` |
+| 16 | Backend OTP Auth Flow, Endpoints & Authz Enforcement | Security Upgrade | `docs/milestones/16-otp-backend-flow.md` |
+| 17 | React 6-Digit OTP Keypad UI & Full E2E Verification | Security Upgrade | `docs/milestones/17-otp-frontend-and-e2e.md` |
 
 ---
 
@@ -279,4 +282,25 @@ Per **Architectural Principle 4.6 (Vertical-Slice-First Development)**, the firs
 - **Database changes:** None.
 - **API changes:** None.
 - **Testing requirements:** Final regression run (`pytest`, `npm run build`, `docker compose config`), secret scan (`git diff` / `git ls-files`).
-- **Completion criteria:** All 14 milestones Completed (or explicitly disclosed if external keys unavailable), `PROJECT_STATUS.md` 100% synchronized.
+- **Completion criteria:** All 14 baseline milestones Completed (or explicitly disclosed if external keys unavailable), `PROJECT_STATUS.md` 100% synchronized.
+
+---
+
+## Post-MVP Security Upgrade Phase (Milestones 15–17 — Approved `2026-12-10`)
+
+Appended cleanly without renumbering completed Milestones 01–14 to upgrade mobile-number-only authentication to backend-enforced, typed-only 6-digit OTP verification.
+
+### Milestone 15: OTP Authentication Backend Foundation
+- **Objective:** Implement CSPRNG OTP generation, HMAC-SHA256 hashing, swappable dev/prod `OTPDeliveryService` with production mock-block guard, `customers.is_phone_verified`, OTP log redaction, plaintext-free Redis `SessionAuthState`, per-session Redis mutex, and cross-session HMAC rate-limit counters.
+- **Dependencies:** Milestone 14.
+- **Completion criteria:** All M15 unit/integration tests and all 81 existing backend tests pass (`89 passed`), docs updated, committed & pushed.
+
+### Milestone 16: Backend OTP Auth Flow, Endpoints & Authorization Enforcement
+- **Objective:** Implement 2-step OTP flow in stateless `AuthAgent` + `OrchestratorGraph`, typed-only `POST /api/v1/sessions/{id}/auth/otp/verify` & `/resend`, dev-only `GET /api/v1/dev/otp/{id}`, strict anti-enumeration decoy challenges, spoken-OTP refusal, `is_otp_verified` enforcement across all protected agents, backend field stripping on unauthenticated `order.track`, and full security test suite.
+- **Dependencies:** Milestone 15.
+- **Completion criteria:** All backend unit, E2E, and security tests pass; docs updated, committed & pushed.
+
+### Milestone 17: React 6-Digit OTP Keypad UI & Full E2E Verification
+- **Objective:** Implement React 6-digit OTP input component (`OtpVerificationCard.jsx`) with auto-focus, paste, leading-zero preservation, 6-digit validation, resend cooldown UI, localhost-only Dev Mode Mock OTP badge, and end-to-end verification of all 5 live voice+OTP scenarios.
+- **Dependencies:** Milestone 16.
+- **Completion criteria:** Frontend tests, Vite build, prod npm audit, backend tests, browser checks, and all 5 live scenarios pass; docs synced, committed & pushed.

@@ -38,6 +38,7 @@ class Customer(Base):
     full_name: Mapped[str] = mapped_column(String(120), nullable=False)
     mobile_number: Mapped[str] = mapped_column(String(15), unique=True, nullable=False)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    is_phone_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

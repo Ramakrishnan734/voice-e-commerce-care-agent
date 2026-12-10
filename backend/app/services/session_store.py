@@ -1,7 +1,11 @@
 """Single-writer Redis session store owned by the LangGraph orchestrator."""
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
+import time
 from typing import Optional
 from uuid import uuid4
 
@@ -10,6 +14,14 @@ from redis.asyncio import Redis
 from app.contracts.session_contracts import SessionState
 
 logger = logging.getLogger(__name__)
+
+_RELEASE_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
 
 
 class SessionNotFoundError(Exception):
@@ -22,6 +34,14 @@ class SessionNotFoundError(Exception):
 
 class SessionStoreError(Exception):
     """Raised when Redis session persistence fails."""
+
+
+class SessionLockTimeoutError(Exception):
+    """Raised when a per-session concurrency lock cannot be acquired in time."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(f"Session busy (lock timeout): {session_id}")
+        self.session_id = session_id
 
 
 class RedisSessionStore:
@@ -111,3 +131,121 @@ class RedisSessionStore:
     async def get_ttl(self, session_id: str) -> int:
         """Return remaining TTL in seconds (-2 if missing, -1 if no expiry)."""
         return int(await self._redis.ttl(self.key_for(session_id)))
+
+    def lock_key_for(self, session_id: str) -> str:
+        """Return the Redis mutex key serializing concurrent requests on one session."""
+        return f"lock:{self._key_prefix}{session_id}"
+
+    async def acquire_session_lock(
+        self,
+        session_id: str,
+        *,
+        ttl_seconds: int = 15,
+        wait_timeout: float = 3.0,
+        poll_interval: float = 0.05,
+    ) -> str:
+        """Acquire a per-session Redis mutex (`SET NX EX`) and return its ownership token."""
+        token = uuid4().hex
+        key = self.lock_key_for(session_id)
+        deadline = time.monotonic() + wait_timeout
+
+        while True:
+            try:
+                acquired = await self._redis.set(key, token, nx=True, ex=ttl_seconds)
+            except Exception as exc:
+                raise SessionStoreError(f"Failed to acquire lock for {session_id}: {exc}") from exc
+
+            if acquired:
+                return token
+            if time.monotonic() >= deadline:
+                raise SessionLockTimeoutError(session_id)
+            await asyncio.sleep(poll_interval)
+
+    async def release_session_lock(self, session_id: str, token: str) -> None:
+        """Release a per-session Redis mutex only if `token` still owns it."""
+        key = self.lock_key_for(session_id)
+        try:
+            await self._redis.eval(_RELEASE_LOCK_LUA, 1, key, token)
+        except Exception as exc:
+            logger.warning(
+                "Failed to release session lock cleanly",
+                extra={"event": "session.lock_release_error", "data": {"error": str(exc)}},
+            )
+
+    @asynccontextmanager
+    async def session_lock(
+        self,
+        session_id: str,
+        *,
+        ttl_seconds: int = 15,
+        wait_timeout: float = 3.0,
+    ) -> AsyncIterator[None]:
+        """Serialize access to a single session to prevent concurrent OTP/state race conditions."""
+        token = await self.acquire_session_lock(
+            session_id,
+            ttl_seconds=ttl_seconds,
+            wait_timeout=wait_timeout,
+        )
+        try:
+            yield
+        finally:
+            await self.release_session_lock(session_id, token)
+
+    @staticmethod
+    def _otp_send_rl_key(mobile_hmac: str) -> str:
+        return f"otp:rl:send:{mobile_hmac}"
+
+    @staticmethod
+    def _otp_fail_rl_key(mobile_hmac: str) -> str:
+        return f"otp:rl:fail:{mobile_hmac}"
+
+    async def check_and_increment_otp_send(
+        self,
+        mobile_hmac: str,
+        *,
+        max_sends: int,
+        window_seconds: int,
+    ) -> tuple[bool, int]:
+        """Atomically enforce cross-session OTP send throttling per HMAC-hashed mobile."""
+        key = self._otp_send_rl_key(mobile_hmac)
+        try:
+            count = int(await self._redis.incr(key))
+            if count == 1:
+                await self._redis.expire(key, window_seconds)
+            return count <= max_sends, count
+        except Exception as exc:
+            raise SessionStoreError(f"Failed OTP send rate-limit check: {exc}") from exc
+
+    async def is_otp_failure_locked(self, mobile_hmac: str, *, max_failures: int) -> bool:
+        """Return True if cross-session failed OTP verifications reached `max_failures`."""
+        key = self._otp_fail_rl_key(mobile_hmac)
+        try:
+            raw = await self._redis.get(key)
+            return raw is not None and int(raw) >= max_failures
+        except Exception as exc:
+            raise SessionStoreError(f"Failed OTP lockout check: {exc}") from exc
+
+    async def record_otp_failure(
+        self,
+        mobile_hmac: str,
+        *,
+        max_failures: int,
+        window_seconds: int,
+    ) -> tuple[bool, int]:
+        """Increment cross-session failed OTP counter and return `(is_now_locked, count)`."""
+        key = self._otp_fail_rl_key(mobile_hmac)
+        try:
+            count = int(await self._redis.incr(key))
+            if count == 1:
+                await self._redis.expire(key, window_seconds)
+            return count >= max_failures, count
+        except Exception as exc:
+            raise SessionStoreError(f"Failed to record OTP failure: {exc}") from exc
+
+    async def clear_otp_failures(self, mobile_hmac: str) -> None:
+        """Clear cross-session failed OTP counter after a successful OTP verification."""
+        key = self._otp_fail_rl_key(mobile_hmac)
+        try:
+            await self._redis.delete(key)
+        except Exception as exc:
+            raise SessionStoreError(f"Failed to clear OTP failure counter: {exc}") from exc

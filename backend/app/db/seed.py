@@ -45,24 +45,33 @@ async def seed_database(database_url: Optional[str] = None) -> dict[str, int]:
                         "full_name": "Aarav Sharma",
                         "mobile_number": "9876543210",
                         "email": "aarav.sharma@example.com",
+                        "is_phone_verified": True,
                     },
                     {
                         "customer_code": "CUST-102",
                         "full_name": "Priya Nair",
                         "mobile_number": "9123456789",
                         "email": "priya.nair@example.com",
+                        "is_phone_verified": True,
                     },
                     {
                         "customer_code": "CUST-103",
                         "full_name": "Rohan Verma",
                         "mobile_number": "9988776655",
                         "email": "rohan.verma@example.com",
+                        "is_phone_verified": True,
                     },
                 ]
                 await session.execute(
                     pg_insert(Customer)
                     .values(customers_data)
                     .on_conflict_do_nothing(index_elements=["customer_code"])
+                )
+                await session.execute(
+                    text(
+                        "UPDATE customers SET is_phone_verified = TRUE "
+                        "WHERE customer_code IN ('CUST-101', 'CUST-102', 'CUST-103')"
+                    )
                 )
 
                 customer_rows = (

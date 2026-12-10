@@ -283,9 +283,16 @@ class OrchestratorNodes:
             session_state.auth.is_authenticated = upd.is_authenticated
             session_state.auth.customer_id = upd.customer_id
             session_state.auth.customer_name = upd.customer_name
-            session_state.auth.mobile_number = upd.mobile_number
             session_state.auth.mobile_number_masked = upd.mobile_number_masked
             session_state.auth.failed_attempts = upd.failed_attempts
+            if upd.auth_stage is not None:
+                session_state.auth.auth_stage = upd.auth_stage
+            if upd.auth_method is not None:
+                session_state.auth.auth_method = upd.auth_method
+            if upd.authenticated_at is not None:
+                session_state.auth.authenticated_at = upd.authenticated_at
+            if upd.auth_expires_at is not None:
+                session_state.auth.auth_expires_at = upd.auth_expires_at
             if upd.is_authenticated:
                 session_state.context.clarification_count = 0
 

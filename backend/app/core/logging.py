@@ -22,12 +22,23 @@ _SENSITIVE_KEY_NAMES = frozenset(
         "token",
         "groq_api_key",
         "elevenlabs_api_key",
+        "otp",
+        "otp_code",
+        "otp_hash",
+        "otp_salt",
+        "otp_secret_key",
+        "verification_code",
+        "passcode",
+        "twilio_auth_token",
     }
 )
 _PHONE_KEY_NAMES = frozenset({"mobile", "mobile_number", "phone", "phone_number"})
 
 _INDIAN_OR_PLUS_PHONE_RE = re.compile(r"(?<!\w)(?:\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?!\w)")
 _GENERIC_10_DIGIT_RE = re.compile(r"(?<!\w)\d{10}(?!\w)")
+_INLINE_OTP_RE = re.compile(
+    r"(?i)\b((?:otp|verification\s+code|passcode|security\s+code)\s*(?:is|:|=)?\s*)\d{4,8}\b"
+)
 
 
 def set_request_id(request_id: Optional[str]) -> None:
@@ -67,9 +78,10 @@ def mask_mobile_number(value: str) -> str:
 
 
 def sanitize_log_text(text: str) -> str:
-    """Mask mobile numbers embedded in free-form log strings."""
+    """Mask mobile numbers and inline OTP phrases embedded in free-form log strings."""
     masked = _INDIAN_OR_PLUS_PHONE_RE.sub(lambda m: mask_mobile_number(m.group(0)), text)
-    return _GENERIC_10_DIGIT_RE.sub(lambda m: mask_mobile_number(m.group(0)), masked)
+    masked = _GENERIC_10_DIGIT_RE.sub(lambda m: mask_mobile_number(m.group(0)), masked)
+    return _INLINE_OTP_RE.sub(r"\1[REDACTED_OTP]", masked)
 
 
 def sanitize_log_payload(obj: Any) -> Any:
