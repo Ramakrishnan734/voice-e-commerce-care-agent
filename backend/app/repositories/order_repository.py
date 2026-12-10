@@ -149,6 +149,7 @@ class OrderRepository:
                 created_refund: Optional[Refund] = None
                 if was_paid:
                     order.payment_status = "refund_pending"
+                    await session.execute(text("SELECT pg_advisory_xact_lock(982451653)"))
                     next_num = int(
                         (
                             await session.execute(

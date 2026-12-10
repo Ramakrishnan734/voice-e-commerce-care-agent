@@ -122,7 +122,8 @@ async def process_voice_turn(
         )
 
     upload_started = time.perf_counter()
-    audio_bytes = await audio.read()
+    max_audio_bytes = request.app.state.settings.stt_max_audio_bytes
+    audio_bytes = await audio.read(max_audio_bytes + 1)
     latencies["upload_ms"] = round((time.perf_counter() - upload_started) * 1000.0, 2)
 
     try:

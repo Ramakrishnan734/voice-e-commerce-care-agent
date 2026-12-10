@@ -8,7 +8,7 @@ from typing import Optional
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.auth_agent import AuthAgent
-from app.contracts.agent_contracts import AgentError, BaseSubAgent, ExtractedEntities
+from app.contracts.agent_contracts import AgentError, AgentOutput, BaseSubAgent, ExtractedEntities
 from app.core.config import Settings
 from app.core.logging import set_session_id
 from app.orchestrator.intent_classifier import IntentClassifier
@@ -206,12 +206,32 @@ class OrchestratorGraph:
                 )
 
             t_agent = time.perf_counter()
-            output = await auth_agent.verify_typed_otp(
-                session_id=session_id,
-                otp_code=otp_code,
-                auth_context=session_state.to_auth_context(),
-                now=current_time,
-            )
+            try:
+                output = await auth_agent.verify_typed_otp(
+                    session_id=session_id,
+                    otp_code=otp_code,
+                    auth_context=session_state.to_auth_context(),
+                    now=current_time,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Auth sub-agent failed unexpectedly during OTP verification",
+                    extra={"event": "agent.error", "data": {"agent": "auth_agent", "error": str(exc)}},
+                )
+                output = AgentOutput(
+                    agent_name="auth_agent",
+                    action_performed="verify_otp",
+                    status="error",
+                    customer_response=(
+                        "I ran into a temporary issue while verifying your code. "
+                        "Please try again in a moment."
+                    ),
+                    error=AgentError(
+                        code="agent_internal_error",
+                        message="Unexpected authentication verification error.",
+                        retryable=True,
+                    ),
+                )
             latencies["agent_ms"] = round((time.perf_counter() - t_agent) * 1000.0, 2)
 
             if output.context_updates.auth_update is not None:
@@ -439,11 +459,31 @@ class OrchestratorGraph:
                     )
 
             t_agent = time.perf_counter()
-            output = await auth_agent.resend_otp(
-                session_id=session_id,
-                auth_context=session_state.to_auth_context(),
-                now=current_time,
-            )
+            try:
+                output = await auth_agent.resend_otp(
+                    session_id=session_id,
+                    auth_context=session_state.to_auth_context(),
+                    now=current_time,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Auth sub-agent failed unexpectedly during OTP resend",
+                    extra={"event": "agent.error", "data": {"agent": "auth_agent", "error": str(exc)}},
+                )
+                output = AgentOutput(
+                    agent_name="auth_agent",
+                    action_performed="resend_otp",
+                    status="error",
+                    customer_response=(
+                        "I ran into a temporary issue while sending a new verification code. "
+                        "Please try again in a moment."
+                    ),
+                    error=AgentError(
+                        code="agent_internal_error",
+                        message="Unexpected authentication resend error.",
+                        retryable=True,
+                    ),
+                )
             latencies["agent_ms"] = round((time.perf_counter() - t_agent) * 1000.0, 2)
 
             if output.context_updates.auth_update is not None:

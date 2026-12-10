@@ -12,15 +12,41 @@ export function pickSupportedMimeType(isTypeSupported) {
  */
 export function useVoiceRecorder() {
   const [isRecording, setIsRecording] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
   const [permissionError, setPermissionError] = useState(null);
   const recorderRef = useRef(null);
   const streamRef = useRef(null);
   const chunksRef = useRef([]);
+  const isStartingRef = useRef(false);
+  const cancelledDuringStartRef = useRef(false);
 
   const start = useCallback(async () => {
+    if (isStartingRef.current || (recorderRef.current && recorderRef.current.state !== "inactive")) {
+      return null;
+    }
+
     setPermissionError(null);
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder === "undefined") {
+      setPermissionError(
+        "Microphone recording is unavailable in this browser or requires a secure (HTTPS/localhost) context."
+      );
+      return false;
+    }
+
+    isStartingRef.current = true;
+    cancelledDuringStartRef.current = false;
+    setIsStarting(true);
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (cancelledDuringStartRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        isStartingRef.current = false;
+        setIsStarting(false);
+        return null;
+      }
+
       streamRef.current = stream;
       const mimeType = pickSupportedMimeType(window.MediaRecorder?.isTypeSupported?.bind(window.MediaRecorder));
       const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
@@ -30,13 +56,19 @@ export function useVoiceRecorder() {
       };
       recorderRef.current = recorder;
       recorder.start();
+      isStartingRef.current = false;
+      setIsStarting(false);
       setIsRecording(true);
       return true;
     } catch (err) {
+      isStartingRef.current = false;
+      setIsStarting(false);
       setPermissionError(
         err?.name === "NotAllowedError"
           ? "Microphone permission was denied. Please allow access and try again."
-          : "Could not access the microphone."
+          : err?.name === "NotFoundError"
+            ? "No microphone device was found. Please connect a microphone and try again."
+            : "Could not access the microphone."
       );
       return false;
     }
@@ -64,6 +96,9 @@ export function useVoiceRecorder() {
   );
 
   const cancel = useCallback(() => {
+    cancelledDuringStartRef.current = true;
+    isStartingRef.current = false;
+    setIsStarting(false);
     const recorder = recorderRef.current;
     chunksRef.current = [];
     if (recorder && recorder.state !== "inactive") {
@@ -80,5 +115,5 @@ export function useVoiceRecorder() {
     setPermissionError(null);
   }, []);
 
-  return { isRecording, permissionError, start, stop, cancel, clearPermissionError };
+  return { isRecording, isStarting, permissionError, start, stop, cancel, clearPermissionError };
 }

@@ -26,7 +26,7 @@ class VerifyOTPRequest(BaseModel):
         ...,
         min_length=6,
         max_length=6,
-        pattern=r"^\d{6}$",
+        pattern=r"^[0-9]{6}$",
         description="Six-digit verification code entered via the UI keypad.",
     )
 

@@ -125,10 +125,12 @@ class ComplaintRepository:
             async with session.begin():
                 order = (
                     await session.execute(
-                        select(Order).where(
+                        select(Order)
+                        .where(
                             Order.order_id == normalized_order,
                             Order.customer_id == customer_id,
                         )
+                        .with_for_update()
                     )
                 ).scalar_one_or_none()
                 if order is None:

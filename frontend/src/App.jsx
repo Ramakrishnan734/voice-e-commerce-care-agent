@@ -45,15 +45,32 @@ export default function App() {
   const rafRef = useRef(null);
   const playbackResolverRef = useRef(null);
   const isMountedRef = useRef(true);
+  const callTokenRef = useRef(0);
+  const abortControllerRef = useRef(null);
 
   const {
     isRecording,
+    isStarting,
     permissionError,
     start,
     stop,
     cancel,
     clearPermissionError,
   } = useVoiceRecorder();
+
+  const abortActiveRequest = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  }, []);
+
+  const beginCallRequest = useCallback(() => {
+    abortActiveRequest();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    return { token: callTokenRef.current, signal: controller.signal };
+  }, [abortActiveRequest]);
 
   const stopAudioAnalysis = useCallback(() => {
     if (rafRef.current) {
@@ -113,6 +130,8 @@ export default function App() {
     refreshHealth();
     return () => {
       isMountedRef.current = false;
+      callTokenRef.current += 1;
+      abortActiveRequest();
       cancel();
       stopPlayback(true);
       if (audioCtxRef.current) {
@@ -120,7 +139,7 @@ export default function App() {
         audioCtxRef.current = null;
       }
     };
-  }, [refreshHealth, cancel, stopPlayback]);
+  }, [refreshHealth, abortActiveRequest, cancel, stopPlayback]);
 
   // Live 1-second resend cooldown timer while OTP keypad is active
   useEffect(() => {
@@ -234,8 +253,11 @@ export default function App() {
   );
 
   const applyTurnOutcome = useCallback(
-    async (turn, { source = "voice", systemEntryText = "" } = {}) => {
-      if (!isMountedRef.current) return;
+    async (
+      turn,
+      { source = "voice", systemEntryText = "", expectedToken = callTokenRef.current } = {}
+    ) => {
+      if (!isMountedRef.current || expectedToken !== callTokenRef.current) return;
 
       const now = formatTimestamp();
       const category = classifyMessageCategory(turn);
@@ -263,7 +285,9 @@ export default function App() {
 
       if (turn.audio_base64 && !turn.tts_fallback) {
         const playback = await playResponse(turn);
-        if (!isMountedRef.current || playback?.interrupted) return;
+        if (!isMountedRef.current || playback?.interrupted || expectedToken !== callTokenRef.current) {
+          return;
+        }
       }
 
       if (turn.session_ended) {
@@ -283,8 +307,10 @@ export default function App() {
   );
 
   const handleTurnRequestError = useCallback(
-    (err) => {
-      if (!isMountedRef.current) return;
+    (err, expectedToken = callTokenRef.current) => {
+      if (!isMountedRef.current || expectedToken !== callTokenRef.current || err?.name === "AbortError") {
+        return;
+      }
       if (err.status === 404) {
         setSessionId(null);
         setOtpState(INITIAL_OTP_UI_STATE);
@@ -301,10 +327,17 @@ export default function App() {
   );
 
   const handleStartCall = useCallback(async () => {
+    callTokenRef.current += 1;
+    const { token, signal } = beginCallRequest();
+    cancel();
+    stopPlayback(true);
+    setIsOtpSubmitting(false);
     setErrorMessage("");
     clearPermissionError();
     try {
-      const session = await startSession();
+      const session = await startSession(fetch, { signal });
+      if (abortControllerRef.current?.signal === signal) abortControllerRef.current = null;
+      if (!isMountedRef.current || token !== callTokenRef.current) return;
       setSessionId(session.session_id);
       refreshHealth();
       setSupportContext(INITIAL_SUPPORT_CONTEXT);
@@ -320,24 +353,26 @@ export default function App() {
       setLastLatency(null);
       setUiState("idle");
     } catch (err) {
+      if (abortControllerRef.current?.signal === signal) abortControllerRef.current = null;
+      if (!isMountedRef.current || token !== callTokenRef.current || err?.name === "AbortError") {
+        return;
+      }
       await refreshHealth();
+      if (!isMountedRef.current || token !== callTokenRef.current) return;
       setErrorMessage(err.message || "Could not start the call. Backend may be unavailable.");
       setUiState("error");
     }
-  }, [clearPermissionError, refreshHealth]);
+  }, [beginCallRequest, cancel, stopPlayback, clearPermissionError, refreshHealth]);
 
   const handleEndCall = useCallback(async () => {
-    if (isRecording) cancel();
+    callTokenRef.current += 1;
+    abortActiveRequest();
+    cancel();
     stopPlayback(true);
 
-    if (sessionId) {
-      try {
-        await endSession(sessionId);
-      } catch {
-        /* best-effort cleanup */
-      }
-    }
-
+    const activeSessionId = sessionId;
+    setIsOtpSubmitting(false);
+    setErrorMessage("");
     setSessionId(null);
     setOtpState(INITIAL_OTP_UI_STATE);
     setDevMockOtp(null);
@@ -346,7 +381,15 @@ export default function App() {
       { role: "system", text: "Call ended", timestamp: formatTimestamp() },
     ]);
     setUiState("ended");
-  }, [isRecording, cancel, stopPlayback, sessionId]);
+
+    if (activeSessionId) {
+      try {
+        await endSession(activeSessionId);
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
+  }, [abortActiveRequest, cancel, stopPlayback, sessionId]);
 
   const handleCancelRecording = useCallback(() => {
     cancel();
@@ -373,20 +416,35 @@ export default function App() {
   }, [clearPermissionError, refreshHealth]);
 
   const handleMicClick = useCallback(async () => {
-    if (uiState === "processing" || uiState === "speaking" || isOtpSubmitting || !sessionId) return;
+    if (
+      uiState === "processing" ||
+      uiState === "speaking" ||
+      isOtpSubmitting ||
+      isStarting ||
+      !sessionId
+    ) {
+      return;
+    }
+
+    const activeToken = callTokenRef.current;
 
     if (!isRecording) {
       const started = await start();
-      if (started) {
+      if (!isMountedRef.current || activeToken !== callTokenRef.current) {
+        if (started === true) cancel();
+        return;
+      }
+      if (started === true) {
         setErrorMessage("");
         setUiState("listening");
-      } else {
+      } else if (started === false) {
         setUiState("error");
       }
       return;
     }
 
     const blob = await stop();
+    if (!isMountedRef.current || activeToken !== callTokenRef.current) return;
     if (!blob || blob.size === 0) {
       setErrorMessage("No audio was captured. Please tap the mic and try speaking again.");
       setUiState("error");
@@ -394,19 +452,25 @@ export default function App() {
     }
 
     setUiState("processing");
+    const { token, signal } = beginCallRequest();
     try {
-      const turn = await sendVoiceTurn(sessionId, blob);
-      await applyTurnOutcome(turn, { source: "voice" });
+      const turn = await sendVoiceTurn(sessionId, blob, fetch, { signal });
+      if (abortControllerRef.current?.signal === signal) abortControllerRef.current = null;
+      await applyTurnOutcome(turn, { source: "voice", expectedToken: token });
     } catch (err) {
-      handleTurnRequestError(err);
+      if (abortControllerRef.current?.signal === signal) abortControllerRef.current = null;
+      handleTurnRequestError(err, token);
     }
   }, [
     uiState,
     isOtpSubmitting,
+    isStarting,
     sessionId,
     isRecording,
     start,
     stop,
+    cancel,
+    beginCallRequest,
     applyTurnOutcome,
     handleTurnRequestError,
   ]);
@@ -414,45 +478,53 @@ export default function App() {
   const handleVerifyOtp = useCallback(
     async (otpCode) => {
       if (!sessionId || isOtpSubmitting) return;
-      if (isRecording) cancel();
+      cancel();
       stopPlayback(true);
       setErrorMessage("");
       setIsOtpSubmitting(true);
       setUiState("processing");
+      const { token, signal } = beginCallRequest();
       try {
-        const turn = await verifyOtp(sessionId, otpCode);
-        if (isMountedRef.current) setIsOtpSubmitting(false);
+        const turn = await verifyOtp(sessionId, otpCode, fetch, { signal });
+        if (abortControllerRef.current?.signal === signal) abortControllerRef.current = null;
+        if (isMountedRef.current && token === callTokenRef.current) setIsOtpSubmitting(false);
         await applyTurnOutcome(turn, {
           source: "verify",
           systemEntryText: "Verification code submitted",
+          expectedToken: token,
         });
       } catch (err) {
-        if (isMountedRef.current) setIsOtpSubmitting(false);
-        handleTurnRequestError(err);
+        if (abortControllerRef.current?.signal === signal) abortControllerRef.current = null;
+        if (isMountedRef.current && token === callTokenRef.current) setIsOtpSubmitting(false);
+        handleTurnRequestError(err, token);
       }
     },
-    [sessionId, isOtpSubmitting, isRecording, cancel, stopPlayback, applyTurnOutcome, handleTurnRequestError]
+    [sessionId, isOtpSubmitting, cancel, stopPlayback, beginCallRequest, applyTurnOutcome, handleTurnRequestError]
   );
 
   const handleResendOtp = useCallback(async () => {
     if (!sessionId || isOtpSubmitting) return;
-    if (isRecording) cancel();
+    cancel();
     stopPlayback(true);
     setErrorMessage("");
     setIsOtpSubmitting(true);
     setUiState("processing");
+    const { token, signal } = beginCallRequest();
     try {
-      const turn = await resendOtp(sessionId);
-      if (isMountedRef.current) setIsOtpSubmitting(false);
+      const turn = await resendOtp(sessionId, fetch, { signal });
+      if (abortControllerRef.current?.signal === signal) abortControllerRef.current = null;
+      if (isMountedRef.current && token === callTokenRef.current) setIsOtpSubmitting(false);
       await applyTurnOutcome(turn, {
         source: "resend",
         systemEntryText: "Requested new verification code",
+        expectedToken: token,
       });
     } catch (err) {
-      if (isMountedRef.current) setIsOtpSubmitting(false);
-      handleTurnRequestError(err);
+      if (abortControllerRef.current?.signal === signal) abortControllerRef.current = null;
+      if (isMountedRef.current && token === callTokenRef.current) setIsOtpSubmitting(false);
+      handleTurnRequestError(err, token);
     }
-  }, [sessionId, isOtpSubmitting, isRecording, cancel, stopPlayback, applyTurnOutcome, handleTurnRequestError]);
+  }, [sessionId, isOtpSubmitting, cancel, stopPlayback, beginCallRequest, applyTurnOutcome, handleTurnRequestError]);
 
   const activeError = errorMessage || permissionError || "";
 
@@ -484,7 +556,7 @@ export default function App() {
             hasSession={Boolean(sessionId)}
             isEnded={uiState === "ended"}
             isRecording={isRecording}
-            isBusy={uiState === "processing" || uiState === "speaking" || isOtpSubmitting}
+            isBusy={uiState === "processing" || uiState === "speaking" || isOtpSubmitting || isStarting}
             onStartCall={handleStartCall}
             onMicClick={handleMicClick}
             onCancelRecording={handleCancelRecording}

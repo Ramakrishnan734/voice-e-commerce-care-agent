@@ -35,13 +35,15 @@ async function parseError(response) {
   return error;
 }
 
-export async function startSession(fetchImpl = fetch) {
-  const response = await fetchImpl(`${API_V1}/sessions`, { method: "POST" });
+export async function startSession(fetchImpl = fetch, options = {}) {
+  const init = { method: "POST" };
+  if (options?.signal) init.signal = options.signal;
+  const response = await fetchImpl(`${API_V1}/sessions`, init);
   if (!response.ok) throw await parseError(response);
   return response.json();
 }
 
-export async function sendVoiceTurn(sessionId, audioBlob, fetchImpl = fetch) {
+export async function sendVoiceTurn(sessionId, audioBlob, fetchImpl = fetch, options = {}) {
   const form = new FormData();
   const ext = (audioBlob.type || "audio/webm").includes("mp4")
     ? "m4a"
@@ -49,33 +51,39 @@ export async function sendVoiceTurn(sessionId, audioBlob, fetchImpl = fetch) {
       ? "ogg"
       : "webm";
   form.append("audio", audioBlob, `recording.${ext}`);
-  const response = await fetchImpl(`${API_V1}/sessions/${encodeURIComponent(sessionId)}/voice`, {
+  const init = {
     method: "POST",
     body: form,
-  });
+  };
+  if (options?.signal) init.signal = options.signal;
+  const response = await fetchImpl(`${API_V1}/sessions/${encodeURIComponent(sessionId)}/voice`, init);
   if (!response.ok) throw await parseError(response);
   return response.json();
 }
 
-export async function verifyOtp(sessionId, otpCode, fetchImpl = fetch) {
+export async function verifyOtp(sessionId, otpCode, fetchImpl = fetch, options = {}) {
+  const init = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ otp: String(otpCode) }),
+  };
+  if (options?.signal) init.signal = options.signal;
   const response = await fetchImpl(
     `${API_V1}/sessions/${encodeURIComponent(sessionId)}/auth/otp/verify`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ otp: String(otpCode) }),
-    }
+    init
   );
   if (!response.ok) throw await parseError(response);
   return response.json();
 }
 
-export async function resendOtp(sessionId, fetchImpl = fetch) {
+export async function resendOtp(sessionId, fetchImpl = fetch, options = {}) {
+  const init = {
+    method: "POST",
+  };
+  if (options?.signal) init.signal = options.signal;
   const response = await fetchImpl(
     `${API_V1}/sessions/${encodeURIComponent(sessionId)}/auth/otp/resend`,
-    {
-      method: "POST",
-    }
+    init
   );
   if (!response.ok) throw await parseError(response);
   return response.json();
