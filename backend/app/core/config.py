@@ -128,14 +128,30 @@ class Settings(BaseSettings):
                 raise RuntimeError(
                     "Mock OTP delivery (OTP_DELIVERY_PROVIDER=mock) is strictly forbidden in production."
                 )
+            secret = (self.otp_secret_key or "").strip()
             if (
-                not self.otp_secret_key
-                or self.otp_secret_key == _OTP_SECRET_PLACEHOLDER
-                or len(self.otp_secret_key) < 32
+                not secret
+                or secret == _OTP_SECRET_PLACEHOLDER
+                or len(secret) < 32
             ):
                 raise RuntimeError(
                     "OTP_SECRET_KEY must be configured with at least 32 characters in production."
                 )
+            if provider == "twilio":
+                missing_twilio = [
+                    name
+                    for name, val in (
+                        ("TWILIO_ACCOUNT_SID", self.twilio_account_sid),
+                        ("TWILIO_AUTH_TOKEN", self.twilio_auth_token),
+                        ("TWILIO_FROM_NUMBER", self.twilio_from_number),
+                    )
+                    if not val or not val.strip()
+                ]
+                if missing_twilio:
+                    raise RuntimeError(
+                        "Production Twilio OTP delivery requires non-empty credentials: "
+                        + ", ".join(missing_twilio)
+                    )
 
 
 @lru_cache(maxsize=1)

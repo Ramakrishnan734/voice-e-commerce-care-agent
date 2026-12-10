@@ -113,6 +113,28 @@ def test_production_security_config_blocks_mock_otp_and_weak_secret() -> None:
     with pytest.raises(RuntimeError, match="at least 32 characters"):
         prod_weak_secret.validate_security_config()
 
+    prod_placeholder_secret = Settings(
+        app_env="production",
+        otp_delivery_provider="twilio",
+        otp_secret_key="change_me_to_a_32_plus_char_random_secret",
+        twilio_account_sid="AC123",
+        twilio_auth_token="tok123",
+        twilio_from_number="+15005550006",
+    )
+    with pytest.raises(RuntimeError, match="at least 32 characters"):
+        prod_placeholder_secret.validate_security_config()
+
+    prod_missing_twilio = Settings(
+        app_env="production",
+        otp_delivery_provider="twilio",
+        otp_secret_key="z" * 40,
+        twilio_account_sid="AC123",
+        twilio_auth_token="",
+        twilio_from_number=None,
+    )
+    with pytest.raises(RuntimeError, match="TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER"):
+        prod_missing_twilio.validate_security_config()
+
     prod_valid = Settings(
         app_env="production",
         otp_delivery_provider="twilio",
