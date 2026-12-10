@@ -17,7 +17,7 @@ Mic -> React (VoiceCare Light SaaS UI + 6-Digit OTP Keypad)
 ```
 
 > [!NOTE]
-> **Project Status:** All **17 / 17** engineering milestones (baseline voice pipeline, Light Minimal SaaS UI redesign, and typed-only OTP authentication upgrade) are implemented and locally verified (`100/100` backend tests, `14/14` frontend tests, live Groq/ElevenLabs 5-scenario voice+OTP E2E, and local 4-container Docker Compose smoke test). **Cloud deployment on AWS EC2 and live Twilio SMS delivery have not been executed yet.**
+> **Project Status:** All **17 / 17** engineering milestones and the **5-Phase Comprehensive QA Audit** (`167/171` passed, `0` failed, `4` honestly blocked) are implemented and locally verified (`111/111` backend tests, `24/24` frontend tests, live Groq/ElevenLabs voice+OTP E2E, controlled `20`-user concurrency benchmark, and local 4-container Docker Compose verification). **Cloud deployment on AWS EC2 and live Twilio SMS delivery have not been executed yet.**
 
 ---
 
@@ -179,8 +179,8 @@ cd backend && .venv/bin/pytest -v
 cd frontend && npm test && npm run build && npm audit --omit=dev
 ```
 
-- **Backend:** **`100 passed, 0 skipped`** (includes unit tests, PostgreSQL/Redis integration tests, 9 full REST E2E scenarios, 11 dedicated OTP security & threat tests in `tests/test_otp_security.py`, and live Groq Whisper + ElevenLabs TTS smoke tests when keys are present in `.env`).
-- **Frontend:** **`14 passed`** (`voiceApi`, `checkHealth`, `pickSupportedMimeType`, `sessionContext`, and `otpHelpers`), clean production Vite bundle (`Dev Mode Mock OTP` verified dead-code eliminated), and **`0` production npm vulnerabilities**.
+- **Backend:** **`111 passed, 0 skipped`** (includes unit tests, PostgreSQL/Redis integration tests, 9 full REST E2E scenarios, 11 dedicated OTP security & threat tests in `tests/test_otp_security.py`, 11 comprehensive QA concurrency/resilience/security regression tests in `tests/test_qa_audit.py`, and live Groq Whisper + ElevenLabs TTS smoke tests when keys are present in `.env`).
+- **Frontend:** **`24 passed`** (`voiceApi`, `checkHealth`, `pickSupportedMimeType`, `sessionContext`, `otpHelpers`, and 10 QA regression tests in `src/api/qaAudit.test.js`), clean production Vite bundle (`Dev Mode Mock OTP` verified dead-code eliminated), and **`0` production npm vulnerabilities**.
 - **Local Docker Verification:** `docker compose --env-file .env.example up -d --build --wait` verified all 4 containers healthy with `/health` (`200`) and `POST /api/v1/sessions` (`201`) through Nginx; production fail-fast guards verified directly inside the built backend image (`mock`, placeholder secret, and missing Twilio credentials all rejected at startup; `/api/v1/dev/otp/{session_id}` unmounted).
 
 ---
@@ -203,7 +203,7 @@ backend/app/
   db/               init.sql, models.py, seed.py
 frontend/src/
   App.jsx, App.css, styles/tokens.css
-  api/              voiceApi.js, voiceApi.test.js
+  api/              voiceApi.js, voiceApi.test.js, qaAudit.test.js
   hooks/            useVoiceRecorder.js
   utils/            otpHelpers.js, sessionContext.js
   components/       Header.jsx, VoiceOrb.jsx, CallControls.jsx, OtpVerificationCard.jsx,
@@ -222,6 +222,7 @@ docs/               architecture analysis & finalization, roadmap, API reference
 - [REST API Reference](docs/API_REFERENCE.md)
 - [Database Schema & Business Rules](docs/DATABASE_SCHEMA.md)
 - [AWS EC2 Deployment Runbook](docs/DEPLOYMENT_AWS_EC2.md)
+- [Comprehensive QA Audit Report](docs/QA_TEST_REPORT.md)
 
 ---
 
