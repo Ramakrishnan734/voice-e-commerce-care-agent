@@ -469,6 +469,236 @@ button:focus-visible {
   color: var(--text-primary);
 }
 
+/* 6-Digit Typed OTP Verification Card */
+.vc-otp-card {
+  margin-top: 22px;
+  width: 100%;
+  max-width: 396px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 18px 20px;
+  animation: msg-enter 0.22s ease-out;
+}
+
+.vc-otp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.vc-otp-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vc-otp-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.vc-otp-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.vc-otp-attempts {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+}
+
+.vc-otp-desc {
+  margin: 0 0 12px;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.vc-otp-desc strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.vc-otp-dev-badge {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  border: 1px dashed rgba(229, 161, 58, 0.45);
+  font-size: 0.75rem;
+}
+
+.vc-otp-dev-label {
+  color: #92400e;
+  font-weight: 500;
+}
+
+.vc-otp-dev-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #78350f;
+}
+
+.vc-otp-dev-fill {
+  border: 1px solid rgba(229, 161, 58, 0.5);
+  background: var(--bg-surface);
+  color: #78350f;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.vc-otp-dev-fill:hover:not(:disabled) {
+  background: #fef3c7;
+}
+
+.vc-otp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vc-otp-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.vc-otp-digit {
+  width: 100%;
+  height: 46px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 1.12rem;
+  font-weight: 600;
+  text-align: center;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.vc-otp-digit:focus {
+  outline: none;
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(91, 110, 245, 0.16);
+}
+
+.vc-otp-digit.has-error {
+  border-color: rgba(220, 82, 82, 0.65);
+  background: var(--error-soft);
+}
+
+.vc-otp-digit:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.vc-otp-feedback {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.vc-otp-feedback-error {
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.vc-otp-feedback-warning {
+  background: var(--warning-soft);
+  color: #92400e;
+}
+
+.vc-otp-feedback-info {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.vc-otp-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vc-otp-submit {
+  flex: 1;
+  padding: 10px 16px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(91, 110, 245, 0.22);
+  transition: background 0.16s ease, opacity 0.16s ease;
+}
+
+.vc-otp-submit:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.vc-otp-submit:disabled {
+  background: #cbd5e1;
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.vc-otp-resend {
+  padding: 10px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.vc-otp-resend:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.vc-otp-resend:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 /* Compact Support Context Strip */
 .vc-context-strip {
   margin-top: 24px;
@@ -781,6 +1011,19 @@ button:focus-visible {
   .vc-mic-btn {
     width: 62px;
     height: 62px;
+  }
+
+  .vc-otp-card {
+    padding: 15px 14px;
+  }
+
+  .vc-otp-grid {
+    gap: 6px;
+  }
+
+  .vc-otp-digit {
+    height: 42px;
+    font-size: 1.02rem;
   }
 
   .vc-transcript-panel {

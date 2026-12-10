@@ -57,6 +57,46 @@ export async function sendVoiceTurn(sessionId, audioBlob, fetchImpl = fetch) {
   return response.json();
 }
 
+export async function verifyOtp(sessionId, otpCode, fetchImpl = fetch) {
+  const response = await fetchImpl(
+    `${API_V1}/sessions/${encodeURIComponent(sessionId)}/auth/otp/verify`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ otp: String(otpCode) }),
+    }
+  );
+  if (!response.ok) throw await parseError(response);
+  return response.json();
+}
+
+export async function resendOtp(sessionId, fetchImpl = fetch) {
+  const response = await fetchImpl(
+    `${API_V1}/sessions/${encodeURIComponent(sessionId)}/auth/otp/resend`,
+    {
+      method: "POST",
+    }
+  );
+  if (!response.ok) throw await parseError(response);
+  return response.json();
+}
+
+export async function fetchDevMockOtp(
+  sessionId,
+  fetchImpl = fetch,
+  isDev = import.meta.env.DEV
+) {
+  if (!isDev || !sessionId) return null;
+  try {
+    const response = await fetchImpl(`${API_V1}/dev/otp/${encodeURIComponent(sessionId)}`);
+    if (!response.ok) return null;
+    const data = await response.json();
+    return typeof data?.otp === "string" ? data.otp : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function endSession(sessionId, fetchImpl = fetch) {
   const response = await fetchImpl(`${API_V1}/sessions/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",

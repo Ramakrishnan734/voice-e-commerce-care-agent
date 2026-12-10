@@ -40,7 +40,12 @@ export function extractSupportContext(prev = INITIAL_SUPPORT_CONTEXT, turn = {})
 export function classifyMessageCategory(turn = {}) {
   const { status, agent, intent } = turn;
 
-  if (status === "requires_auth" || agent === "auth_agent" || intent === "auth") {
+  if (
+    status === "requires_auth" ||
+    status === "otp_required" ||
+    agent === "auth_agent" ||
+    intent === "auth"
+  ) {
     return { key: "auth", label: "Verification" };
   }
   if (intent === "order" || agent === "order_agent") {

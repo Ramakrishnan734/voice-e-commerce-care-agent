@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import logging
+import re
 import time
 from typing import Literal, Optional
 
@@ -128,15 +129,22 @@ def determine_route(
         return "goodbye"
 
     # When an OTP challenge is pending, refuse spoken OTPs and block bypass attempts.
-    # Only allow switching to a new valid 10-digit mobile number when explicitly
-    # classified as an auth entity (never greedily concatenate unrelated digits).
+    # Only allow switching to a DIFFERENT valid 10-digit mobile number explicitly spoken
+    # in the current transcript (prevents LLM history carry-over & digit concatenation).
     if session_state.auth.auth_stage == "otp_pending":
-        if (
-            classification.intent == "auth"
-            and classification.entities.mobile_number
-            and normalize_mobile_number(classification.entities.mobile_number) is not None
-        ):
-            return "auth"
+        cleaned_for_phone = re.sub(r"(?i)\b(?:ord|ref|cmp)[-\s]?\d{3,6}\b", "", transcript)
+        spoken_mobile = normalize_mobile_number(cleaned_for_phone)
+        if classification.intent == "auth" and spoken_mobile is not None:
+            new_hmac = hash_mobile_for_rate_limit(
+                spoken_mobile, secret_key=settings.effective_otp_secret_key()
+            )
+            current_hmac = (
+                session_state.auth.otp_challenge.mobile_hmac
+                if session_state.auth.otp_challenge is not None
+                else None
+            )
+            if new_hmac != current_hmac:
+                return "auth"
         return "otp_pending_guard"
 
     if (

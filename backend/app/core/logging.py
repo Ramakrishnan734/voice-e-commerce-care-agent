@@ -34,7 +34,9 @@ _SENSITIVE_KEY_NAMES = frozenset(
 )
 _PHONE_KEY_NAMES = frozenset({"mobile", "mobile_number", "phone", "phone_number"})
 
-_INDIAN_OR_PLUS_PHONE_RE = re.compile(r"(?<!\w)(?:\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?!\w)")
+_INDIAN_OR_PLUS_PHONE_RE = re.compile(
+    r"(?<!\w)(?:\+?91[\s-]?)?(?:[6-9]\d{4}[\s-]?\d{5}|[6-9]\d{2}[\s-]?\d{3}[\s-]?\d{4})(?!\w)"
+)
 _GENERIC_10_DIGIT_RE = re.compile(r"(?<!\w)\d{10}(?!\w)")
 _INLINE_OTP_RE = re.compile(
     r"(?i)\b((?:otp|verification\s+code|passcode|security\s+code)\s*(?:is|:|=)?\s*)\d{4,8}\b"

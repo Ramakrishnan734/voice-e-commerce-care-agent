@@ -3,15 +3,20 @@ import {
   base64ToAudioUrl,
   checkHealth,
   endSession,
+  fetchDevMockOtp,
+  resendOtp,
   sendVoiceTurn,
   startSession,
+  verifyOtp,
 } from "./api/voiceApi.js";
 import CallControls from "./components/CallControls.jsx";
 import ConversationTranscript from "./components/ConversationTranscript.jsx";
 import Header from "./components/Header.jsx";
+import OtpVerificationCard from "./components/OtpVerificationCard.jsx";
 import SupportContextStrip from "./components/SupportContextStrip.jsx";
 import VoiceOrb from "./components/VoiceOrb.jsx";
 import { useVoiceRecorder } from "./hooks/useVoiceRecorder.js";
+import { INITIAL_OTP_UI_STATE, deriveOtpUiState } from "./utils/otpHelpers.js";
 import {
   INITIAL_SUPPORT_CONTEXT,
   classifyMessageCategory,
@@ -25,6 +30,9 @@ export default function App() {
   const [healthStatus, setHealthStatus] = useState("checking");
   const [messages, setMessages] = useState([]);
   const [supportContext, setSupportContext] = useState(INITIAL_SUPPORT_CONTEXT);
+  const [otpState, setOtpState] = useState(INITIAL_OTP_UI_STATE);
+  const [devMockOtp, setDevMockOtp] = useState(null);
+  const [isOtpSubmitting, setIsOtpSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [lastLatency, setLastLatency] = useState(null);
   const [audioLevel, setAudioLevel] = useState(0);
@@ -114,6 +122,37 @@ export default function App() {
     };
   }, [refreshHealth, cancel, stopPlayback]);
 
+  // Live 1-second resend cooldown timer while OTP keypad is active
+  useEffect(() => {
+    if (!otpState.active || otpState.cooldownSeconds <= 0) return undefined;
+    const timer = window.setInterval(() => {
+      setOtpState((prev) =>
+        prev.active && prev.cooldownSeconds > 0
+          ? { ...prev, cooldownSeconds: Math.max(0, prev.cooldownSeconds - 1) }
+          : prev
+      );
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpState.active, otpState.cooldownSeconds]);
+
+  // Local development only: inspect active mock OTP when a new challenge is issued or rotated
+  useEffect(() => {
+    if (!import.meta.env.DEV) return undefined;
+    if (!otpState.active || !sessionId || otpState.isExpired) {
+      setDevMockOtp(null);
+      return undefined;
+    }
+    let cancelled = false;
+    fetchDevMockOtp(sessionId).then((code) => {
+      if (!cancelled && isMountedRef.current) {
+        setDevMockOtp(code);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [otpState.active, otpState.challengeNonce, otpState.isExpired, sessionId]);
+
   const startAudioAnalysis = useCallback((audio) => {
     try {
       const prefersReducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
@@ -194,6 +233,73 @@ export default function App() {
     [releaseAudioUrl, startAudioAnalysis, stopAudioAnalysis, stopPlayback]
   );
 
+  const applyTurnOutcome = useCallback(
+    async (turn, { source = "voice", systemEntryText = "" } = {}) => {
+      if (!isMountedRef.current) return;
+
+      const now = formatTimestamp();
+      const category = classifyMessageCategory(turn);
+
+      setLastLatency(turn.latency_ms?.total_ms ?? null);
+      setSupportContext((prev) => extractSupportContext(prev, turn));
+      setOtpState((prev) => deriveOtpUiState(prev, turn, source));
+      setMessages((prev) => [
+        ...prev,
+        ...(systemEntryText
+          ? [{ role: "system", text: systemEntryText, timestamp: now }]
+          : turn.transcript
+            ? [{ role: "user", text: turn.transcript, timestamp: now }]
+            : []),
+        {
+          role: "assistant",
+          text: turn.response_text,
+          fallback: turn.tts_fallback,
+          status: turn.status,
+          category: category.key,
+          categoryLabel: category.label,
+          timestamp: now,
+        },
+      ]);
+
+      if (turn.audio_base64 && !turn.tts_fallback) {
+        const playback = await playResponse(turn);
+        if (!isMountedRef.current || playback?.interrupted) return;
+      }
+
+      if (turn.session_ended) {
+        setSessionId(null);
+        setOtpState(INITIAL_OTP_UI_STATE);
+        setDevMockOtp(null);
+        setMessages((prev) => [
+          ...prev,
+          { role: "system", text: "Call ended", timestamp: formatTimestamp() },
+        ]);
+        setUiState("ended");
+      } else {
+        setUiState("idle");
+      }
+    },
+    [playResponse]
+  );
+
+  const handleTurnRequestError = useCallback(
+    (err) => {
+      if (!isMountedRef.current) return;
+      if (err.status === 404) {
+        setSessionId(null);
+        setOtpState(INITIAL_OTP_UI_STATE);
+        setDevMockOtp(null);
+        setErrorMessage("This call session has expired. Please start a new call.");
+        setUiState("error");
+      } else {
+        refreshHealth();
+        setErrorMessage(err.message || "Could not process your request.");
+        setUiState("error");
+      }
+    },
+    [refreshHealth]
+  );
+
   const handleStartCall = useCallback(async () => {
     setErrorMessage("");
     clearPermissionError();
@@ -202,6 +308,8 @@ export default function App() {
       setSessionId(session.session_id);
       refreshHealth();
       setSupportContext(INITIAL_SUPPORT_CONTEXT);
+      setOtpState(INITIAL_OTP_UI_STATE);
+      setDevMockOtp(null);
       setMessages([
         {
           role: "system",
@@ -231,6 +339,8 @@ export default function App() {
     }
 
     setSessionId(null);
+    setOtpState(INITIAL_OTP_UI_STATE);
+    setDevMockOtp(null);
     setMessages((prev) => [
       ...prev,
       { role: "system", text: "Call ended", timestamp: formatTimestamp() },
@@ -263,7 +373,7 @@ export default function App() {
   }, [clearPermissionError, refreshHealth]);
 
   const handleMicClick = useCallback(async () => {
-    if (uiState === "processing" || uiState === "speaking" || !sessionId) return;
+    if (uiState === "processing" || uiState === "speaking" || isOtpSubmitting || !sessionId) return;
 
     if (!isRecording) {
       const started = await start();
@@ -286,55 +396,63 @@ export default function App() {
     setUiState("processing");
     try {
       const turn = await sendVoiceTurn(sessionId, blob);
-      if (!isMountedRef.current) return;
-
-      const now = formatTimestamp();
-      const category = classifyMessageCategory(turn);
-
-      setLastLatency(turn.latency_ms?.total_ms ?? null);
-      setSupportContext((prev) => extractSupportContext(prev, turn));
-      setMessages((prev) => [
-        ...prev,
-        ...(turn.transcript ? [{ role: "user", text: turn.transcript, timestamp: now }] : []),
-        {
-          role: "assistant",
-          text: turn.response_text,
-          fallback: turn.tts_fallback,
-          status: turn.status,
-          category: category.key,
-          categoryLabel: category.label,
-          timestamp: now,
-        },
-      ]);
-
-      if (turn.audio_base64 && !turn.tts_fallback) {
-        const playback = await playResponse(turn);
-        if (!isMountedRef.current || playback?.interrupted) return;
-      }
-
-      if (turn.session_ended) {
-        setSessionId(null);
-        setMessages((prev) => [
-          ...prev,
-          { role: "system", text: "Call ended", timestamp: formatTimestamp() },
-        ]);
-        setUiState("ended");
-      } else {
-        setUiState("idle");
-      }
+      await applyTurnOutcome(turn, { source: "voice" });
     } catch (err) {
-      if (!isMountedRef.current) return;
-      if (err.status === 404) {
-        setSessionId(null);
-        setErrorMessage("This call session has expired. Please start a new call.");
-        setUiState("error");
-      } else {
-        refreshHealth();
-        setErrorMessage(err.message || "Could not process your request.");
-        setUiState("error");
-      }
+      handleTurnRequestError(err);
     }
-  }, [uiState, sessionId, isRecording, start, stop, playResponse, refreshHealth]);
+  }, [
+    uiState,
+    isOtpSubmitting,
+    sessionId,
+    isRecording,
+    start,
+    stop,
+    applyTurnOutcome,
+    handleTurnRequestError,
+  ]);
+
+  const handleVerifyOtp = useCallback(
+    async (otpCode) => {
+      if (!sessionId || isOtpSubmitting) return;
+      if (isRecording) cancel();
+      stopPlayback(true);
+      setErrorMessage("");
+      setIsOtpSubmitting(true);
+      setUiState("processing");
+      try {
+        const turn = await verifyOtp(sessionId, otpCode);
+        if (isMountedRef.current) setIsOtpSubmitting(false);
+        await applyTurnOutcome(turn, {
+          source: "verify",
+          systemEntryText: "Verification code submitted",
+        });
+      } catch (err) {
+        if (isMountedRef.current) setIsOtpSubmitting(false);
+        handleTurnRequestError(err);
+      }
+    },
+    [sessionId, isOtpSubmitting, isRecording, cancel, stopPlayback, applyTurnOutcome, handleTurnRequestError]
+  );
+
+  const handleResendOtp = useCallback(async () => {
+    if (!sessionId || isOtpSubmitting) return;
+    if (isRecording) cancel();
+    stopPlayback(true);
+    setErrorMessage("");
+    setIsOtpSubmitting(true);
+    setUiState("processing");
+    try {
+      const turn = await resendOtp(sessionId);
+      if (isMountedRef.current) setIsOtpSubmitting(false);
+      await applyTurnOutcome(turn, {
+        source: "resend",
+        systemEntryText: "Requested new verification code",
+      });
+    } catch (err) {
+      if (isMountedRef.current) setIsOtpSubmitting(false);
+      handleTurnRequestError(err);
+    }
+  }, [sessionId, isOtpSubmitting, isRecording, cancel, stopPlayback, applyTurnOutcome, handleTurnRequestError]);
 
   const activeError = errorMessage || permissionError || "";
 
@@ -352,11 +470,21 @@ export default function App() {
             onRetry={handleRetry}
           />
 
+          {Boolean(sessionId) && otpState.active && (
+            <OtpVerificationCard
+              otpState={otpState}
+              devMockOtp={devMockOtp}
+              isSubmitting={isOtpSubmitting}
+              onVerify={handleVerifyOtp}
+              onResend={handleResendOtp}
+            />
+          )}
+
           <CallControls
             hasSession={Boolean(sessionId)}
             isEnded={uiState === "ended"}
             isRecording={isRecording}
-            isBusy={uiState === "processing" || uiState === "speaking"}
+            isBusy={uiState === "processing" || uiState === "speaking" || isOtpSubmitting}
             onStartCall={handleStartCall}
             onMicClick={handleMicClick}
             onCancelRecording={handleCancelRecording}
