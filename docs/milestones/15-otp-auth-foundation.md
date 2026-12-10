@@ -177,7 +177,7 @@ No external HTTP routes added or changed in Milestone 15 (OTP verify/resend and 
 ## Git Synchronization Record
 
 - **Branch name:** `main`
-- **Commit hash:** `Pending commit (recorded after commit)`
+- **Commit hash:** `441ea73`
 - **Commit message:** `feat(auth): implement OTP crypto, delivery service, DB verification flag, and Redis locks/rate-limits`
 - **Tests performed before committing:** `seed.py`, `pytest -v tests/test_otp_foundation.py` (`8 passed`), `pytest -q` (`89 passed, 0 skipped`)
-- **Push status:** Pending push
+- **Push status:** Pushed to `origin/main`
