@@ -77,6 +77,10 @@ End-to-end architecture verified in code, tests, and `README.md`.
 | Final frontend build | `cd frontend && npm run build` | Clean production bundle | `dist/assets/index-CNa8zejp.js 147.75 kB` (`48.01 kB` gzip) | Passed |
 | Final prod npm audit | `cd frontend && npm audit --omit=dev` | Zero prod vulnerabilities | `found 0 vulnerabilities` | Passed |
 | Secret & tracked-file scan | `git ls-files` + `git grep` | No `.env`, `.venv`, `node_modules`, or keys | Only `.env.example` & `frontend/.env.example`; `0` secret matches | Passed |
+| Live API smoke tests | `cd backend && .venv/bin/pytest -v -k live_smoke` | Both Groq Whisper STT & ElevenLabs TTS pass | `2 passed in 0.76s` | Passed |
+| Full backend regression (live keys) | `cd backend && .venv/bin/pytest -q` | All 81 tests pass with 0 skipped | `81 passed in 3.95s` (`0` skipped) | Passed |
+| Live E2E REST voice turn | `POST /api/v1/sessions/{id}/voice` (spoken MP3 `"Where is my order ORD 1002?"`) | `intent="order"`, `agent="order_agent"`, `tts_fallback=false` | `ORD-1002` shipped response in `1,464.08 ms` (`170,028` base64 chars) | Passed |
+| Live browser mic-to-speaker session | `http://127.0.0.1:5173` | Full spoken voice turns across agents | Verified live by user with desired outputs | Passed |
 
 ---
 
@@ -89,16 +93,17 @@ End-to-end architecture verified in code, tests, and `README.md`.
 
 ## 12. Problems and Solutions
 
-- **Explicit disclosure of external-key & local Docker Desktop items:** Kept all unrun external-key checks (`test_groq_whisper_live_smoke`, `test_elevenlabs_tts_live_smoke`, live browser mic check) and the deferred local Docker `backend` image build (due to local Docker Desktop PyPI throttling) transparently documented in `README.md`, `PROJECT_STATUS.md`, and milestone docs.
+- **Explicit disclosure of external-key & local Docker Desktop items:** Kept the deferred local Docker `backend` image build (due to local Docker Desktop PyPI throttling) transparently documented in `README.md`, `PROJECT_STATUS.md`, and milestone docs.
+- **Live-API compatibility fixes (`9736581`, `95d8198`):**
+  1. ElevenLabs legacy voice `21m00Tcm4TlvDq8ikWAM` returned HTTP `402` on free API plans; switched default to free-tier premade voice **Sarah** (`EXAVITQu4vr4xnSDxMaL`).
+  2. Groq retired `llama-3.3-70b-versatile` (HTTP `404`); switched default to active **`qwen/qwen3.8-27b`**.
 
 ---
 
 ## 13. Pending Work
 
-- Optional user-side runtime checks once `GROQ_API_KEY` and `ELEVENLABS_API_KEY` are added to `.env`:
-  1. Live STT/TTS pytest smoke tests (`pytest -v`).
-  2. Live browser mic-to-speaker check (`http://127.0.0.1:5173`).
-  3. Full 4-container `docker compose up -d --build` on AWS EC2 / unthrottled Docker host.
+- Optional deployment check:
+  1. Run full 4-container `docker compose up -d --build` on AWS EC2 / unthrottled Docker host per `docs/DEPLOYMENT_AWS_EC2.md`.
 
 ---
 

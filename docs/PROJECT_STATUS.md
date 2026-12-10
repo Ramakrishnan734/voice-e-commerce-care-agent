@@ -12,12 +12,12 @@
   - **Frontend:** React (Vite)
   - **Backend:** Python 3.12 + FastAPI
   - **Speech-to-Text:** Whisper — Groq Whisper API (`whisper-large-v3-turbo`) behind swappable `STTService`
-  - **AI Orchestration:** LangGraph + Groq
-  - **Text-to-Speech:** ElevenLabs
+  - **AI Orchestration:** LangGraph + Groq (`qwen/qwen3.8-27b`)
+  - **Text-to-Speech:** ElevenLabs (`eleven_flash_v2_5`, voice Sarah `EXAVITQu4vr4xnSDxMaL`)
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **Completed — All 14 Milestones Delivered (`100.00%`); Ready for Live API Keys & EC2 Deployment**
+- **Current Overall Status:** **Completed & Live-Verified — All 14 Milestones Delivered (`100.00%`)**
 - **Last Updated:** `2026-12-10`
 
 ---
@@ -52,7 +52,7 @@
 | 11 | Refund Agent | Completed | [11-refund-agent.md](milestones/11-refund-agent.md) | `RefundRepository` (SLA escalation rules) + stateless `RefundAgent` wired into `OrchestratorGraph`, `6/6` M11 tests passing (`70 passed, 2 skipped` total) |
 | 12 | End-to-End Testing & Hardening | Completed | [12-end-to-end-testing.md](milestones/12-end-to-end-testing.md) | Orchestrator & frontend hardening, 9 full E2E scenarios, `API_REFERENCE.md`, `DATABASE_SCHEMA.md`; backend `79 passed, 2 skipped`, frontend `6 passed`, `0` prod npm vulnerabilities |
 | 13 | Dockerization & AWS EC2 Deployment | Completed | [13-docker-and-deployment.md](milestones/13-docker-and-deployment.md) | `backend/Dockerfile` (`uv`, non-root `appuser`), `frontend/Dockerfile` + `nginx.conf`, `docker-compose.yml`, `DEPLOYMENT_AWS_EC2.md`; `compose config`, `frontend` build & `nginx -t` passed (live `backend` build deferred due to local PyPI throttling) |
-| 14 | Final Validation & Portfolio Handoff | Completed | [14-final-validation.md](milestones/14-final-validation.md) | Portfolio `README.md` authored, final regression (`79 passed, 2 skipped` backend; `6 passed` frontend; `0` prod npm vulnerabilities), secret audit clean, `PROJECT_STATUS.md` synchronized (`100.00%`) |
+| 14 | Final Validation & Portfolio Handoff | Completed | [14-final-validation.md](milestones/14-final-validation.md) | Portfolio `README.md`, `81 passed, 0 skipped` backend tests (incl. live STT/TTS), `6 passed` frontend, `1,464 ms` live E2E turn, user-verified browser voice calls, clean secret audit (`100.00%`) |
 
 ---
 
@@ -74,9 +74,9 @@
   - Refund Agent (`backend/app/repositories/refund_repository.py`, `backend/app/agents/refund_agent.py`): ownership-scoped status lookups & SLA-enforced escalation.
   - E2E Testing & Hardening (`backend/tests/test_e2e_scenarios.py`, `docs/API_REFERENCE.md`, `docs/DATABASE_SCHEMA.md`): 9 full-stack REST scenarios, orchestrator exception/default hardening, same-origin frontend proxy fix (`79 passed, 2 skipped` backend; `6 passed` frontend; `0` prod npm vulnerabilities).
   - Dockerization & EC2 (`backend/Dockerfile`, `frontend/Dockerfile`, `frontend/nginx.conf`, `docker-compose.yml`, `docs/DEPLOYMENT_AWS_EC2.md`): `docker compose config`, `frontend` image build, and `nginx -t` verified.
-  - Final Validation & Handoff (`README.md`, `docs/milestones/14-final-validation.md`): portfolio README, full regression pass, clean secret scan.
+  - Final Validation & Handoff (`README.md`, `docs/milestones/14-final-validation.md`): portfolio README, `81 passed, 0 skipped` live-API regression, `1,464 ms` live E2E voice turn, user-verified browser mic-to-speaker calls, clean secret scan.
 - **Remaining in Current Milestone:** None.
-- **Immediate Next Action:** Add `GROQ_API_KEY` and `ELEVENLABS_API_KEY` to `.env` for live voice testing or deploy to AWS EC2 using `docs/DEPLOYMENT_AWS_EC2.md`.
+- **Immediate Next Action:** Optional AWS EC2 deployment (`docs/DEPLOYMENT_AWS_EC2.md`), independent code/security review, or interview preparation.
 
 ---
 
@@ -95,7 +95,7 @@
 - **Milestone 11 — Refund Agent ([11-refund-agent.md](milestones/11-refund-agent.md)):** Implemented `RefundRepository` (SLA-gated escalation) and stateless `RefundAgent` completing all 4 sub-agents (`70 passed, 2 skipped` total).
 - **Milestone 12 — End-to-End Testing & Hardening ([12-end-to-end-testing.md](milestones/12-end-to-end-testing.md)):** Hardened orchestrator defaults/exception recovery and frontend same-origin URL handling; added 9-scenario E2E suite, `API_REFERENCE.md`, and `DATABASE_SCHEMA.md` (`79 passed, 2 skipped` backend; `6 passed` frontend; `0` prod npm vulnerabilities).
 - **Milestone 13 — Dockerization & AWS EC2 Deployment ([13-docker-and-deployment.md](milestones/13-docker-and-deployment.md)):** Added production `Dockerfile`s, `nginx.conf`, `docker-compose.yml`, and `DEPLOYMENT_AWS_EC2.md`; verified `docker compose config`, `frontend` image build, and `nginx -t`.
-- **Milestone 14 — Final Validation & Portfolio Handoff ([14-final-validation.md](milestones/14-final-validation.md)):** Authored portfolio `README.md`, verified final regression (`79 passed, 2 skipped` backend; `6 passed` frontend; `0` prod npm vulnerabilities), completed secret audit, and finalized project status (`100.00%`).
+- **Milestone 14 — Final Validation & Portfolio Handoff ([14-final-validation.md](milestones/14-final-validation.md)):** Authored portfolio `README.md`, resolved live ElevenLabs free-tier voice (`9736581`) and Groq active LLM `qwen/qwen3.8-27b` (`95d8198`), verified `81 passed, 0 skipped` backend tests + `1,464 ms` live E2E voice turn + user-verified browser calls, completed secret audit, and finalized project status (`100.00%`).
 
 ---
 
@@ -103,9 +103,7 @@
 
 | Item | Type | Impact | Action Needed |
 |---|---|---|---|
-| `GROQ_API_KEY` & `ELEVENLABS_API_KEY` | External Credentials | Needed for live STT/LLM/TTS tests in M04, M05, M07 | Add real keys to `.env` for live voice testing |
-| Local `backend` Docker image build & 4-container `up` smoke test | Deferred Verification | Local Docker Desktop throttled `files.pythonhosted.org` (~21 kB/s) | Run `docker compose up -d --build` on AWS EC2 or unthrottled Docker network |
-| Live browser E2E run | Verification | M08 verified by unit tests/build only | Add `GROQ_API_KEY` + `ELEVENLABS_API_KEY` to `.env`, run backend + `npm run dev`, speak "Where is my order ORD-1002?" |
+| Local `backend` Docker image build & 4-container `up` smoke test | Deferred Optional Verification | Local Docker Desktop throttled `files.pythonhosted.org` (~21 kB/s) | Run `docker compose up -d --build` on AWS EC2 or unthrottled Docker network |
 
 ---
 
@@ -147,7 +145,7 @@
   ```bash
   cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
   ```
-- **4. Run test suites:** backend `79 passed, 2 skipped` (without external API keys); frontend `6 passed`:
+- **4. Run test suites:** backend `81 passed, 0 skipped` (with `.env` API keys); frontend `6 passed`:
   ```bash
   cd backend && .venv/bin/pytest -v
   cd frontend && npm install && npm test
@@ -172,5 +170,5 @@
 
 ## J. Next Steps
 
-1. Add real `GROQ_API_KEY` and `ELEVENLABS_API_KEY` to `.env` to run live voice calls locally or on AWS EC2.
-2. Follow [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) when deploying to production.
+1. Follow [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) when deploying to AWS EC2.
+2. Optionally run an independent code & security review or campus-placement interview walkthrough.
