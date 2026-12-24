@@ -1,6 +1,6 @@
 """Normalized events, capability metadata, handoff contract, and errors for streaming STT."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Optional, Union
 
 STTMode = Literal["streaming", "batch"]
@@ -96,6 +96,7 @@ class STTFinalTranscriptEvent:
     failure_reason: Optional[str] = None
     utterance_idx: Optional[int] = None
     is_sanitized: bool = True
+    raw_text: str = field(default="", repr=False)
     event_type: Literal["transcript.final"] = "transcript.final"
 
 
@@ -146,6 +147,12 @@ class STTTranscriptHandoff:
     duration_seconds: Optional[float]
     stt_ms: float
     failure_reason: Optional[str] = None
+    raw_text: str = field(default="", repr=False)
+
+    @property
+    def orchestrator_text(self) -> str:
+        """Internal-only unsanitized text for orchestrator/auth extraction (never logged/emitted)."""
+        return self.raw_text if self.raw_text else self.text
 
 
 class STTConfigurationError(ValueError):

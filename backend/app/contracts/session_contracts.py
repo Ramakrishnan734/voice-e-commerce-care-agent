@@ -116,12 +116,15 @@ class SessionState(BaseModel):
         """Project lightweight immutable metadata for optimistic CAS validation."""
         from app.services.streaming.protocol import SessionSnapshotMeta
 
+        ch = self.auth.otp_challenge
+        otp_ver = f"{ch.sent_at.isoformat()}:{ch.resend_count}" if ch is not None else None
         return SessionSnapshotMeta(
             status=self.status,
             state_version=self.state_version,
             auth_stage=self.auth.auth_stage,
             is_authenticated=self.auth.is_authenticated,
             turn_count=self.turn_count,
+            otp_challenge_version=otp_ver,
         )
 
     def to_auth_context(self) -> AuthContext:

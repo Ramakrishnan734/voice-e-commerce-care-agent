@@ -24,6 +24,20 @@ class OrchestratorResult(BaseModel):
     error: Optional[AgentError] = None
 
 
+class StreamingTurnOutcome(BaseModel):
+    """Outcome of `OrchestratorGraph.run_streaming_turn_commit()` for Phase 3 streaming."""
+
+    committed: bool
+    result: Optional[OrchestratorResult] = None
+    route: str = ""
+    action_performed: Optional[str] = None
+    resumed_from_auth: bool = False
+    state_version: Optional[int] = None
+    is_authenticated: bool = False
+    superseded_reason: Optional[str] = None
+    latency_ms: dict[str, float] = Field(default_factory=dict)
+
+
 class OrchestratorGraphState(TypedDict, total=False):
     """Mutable LangGraph state passed between orchestrator nodes during one turn."""
 
@@ -38,6 +52,7 @@ class OrchestratorGraphState(TypedDict, total=False):
     response_text: str
     intent: str
     sub_action: Optional[str]
+    action_performed: Optional[str]
     agent_name: str
     status: str
     session_ended: bool

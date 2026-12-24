@@ -108,7 +108,7 @@ class Settings(BaseSettings):
     ws_cancel_rate_limit_window_seconds: float = 5.0
     ws_default_response_mode: str = "llm_stream"
     ws_allow_missing_origin: Optional[bool] = None
-    streaming_session_lock_ttl_seconds: int = 5
+    streaming_session_lock_ttl_seconds: int = 15
     streaming_session_lock_wait_seconds: float = 2.0
 
     # Streaming STT & Provider Matrix (VoiceCare v2)
@@ -137,6 +137,17 @@ class Settings(BaseSettings):
     vad_max_utterance_ms: int = 30000
     vad_preroll_ms: int = 256
     vad_idle_state_reset_seconds: float = 10.0
+
+    # Grounded Streaming LLM (VoiceCare v2 M23 — opt-in fail-safe default)
+    streaming_llm_enabled: bool = False
+    groq_response_model: str = "llama-3.1-8b-instant"
+    llm_stream_connect_timeout_seconds: float = 2.0
+    llm_stream_first_token_timeout_seconds: float = 2.5
+    llm_stream_timeout_seconds: float = 8.0
+    llm_stream_temperature: float = 0.2
+    llm_stream_max_tokens: int = 120
+    llm_stream_max_context_chars: int = 2048
+    llm_stream_max_output_chars: int = 800
 
     # Live Provider Verification Kill-Switch (MUST remain false by default)
     enable_live_provider_tests: bool = False
@@ -271,6 +282,43 @@ class Settings(BaseSettings):
             raise RuntimeError("STREAMING_SESSION_LOCK_TTL_SECONDS must be >= 1.")
         if self.streaming_session_lock_wait_seconds <= 0:
             raise RuntimeError("STREAMING_SESSION_LOCK_WAIT_SECONDS must be > 0.")
+
+        if not (self.groq_response_model or "").strip():
+            raise RuntimeError("GROQ_RESPONSE_MODEL must be a non-empty string.")
+        if not math.isfinite(self.llm_stream_timeout_seconds) or not (
+            0.0 < self.llm_stream_timeout_seconds <= 60.0
+        ):
+            raise RuntimeError("LLM_STREAM_TIMEOUT_SECONDS must be a finite number in (0, 60].")
+        if (
+            not math.isfinite(self.llm_stream_connect_timeout_seconds)
+            or self.llm_stream_connect_timeout_seconds <= 0.0
+        ):
+            raise RuntimeError("LLM_STREAM_CONNECT_TIMEOUT_SECONDS must be a finite number > 0.")
+        if (
+            not math.isfinite(self.llm_stream_first_token_timeout_seconds)
+            or self.llm_stream_first_token_timeout_seconds <= 0.0
+        ):
+            raise RuntimeError(
+                "LLM_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS must be a finite number > 0."
+            )
+        if self.llm_stream_connect_timeout_seconds > self.llm_stream_timeout_seconds:
+            raise RuntimeError(
+                "LLM_STREAM_CONNECT_TIMEOUT_SECONDS must be <= LLM_STREAM_TIMEOUT_SECONDS."
+            )
+        if self.llm_stream_first_token_timeout_seconds > self.llm_stream_timeout_seconds:
+            raise RuntimeError(
+                "LLM_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS must be <= LLM_STREAM_TIMEOUT_SECONDS."
+            )
+        if not math.isfinite(self.llm_stream_temperature) or not (
+            0.0 <= self.llm_stream_temperature <= 1.0
+        ):
+            raise RuntimeError("LLM_STREAM_TEMPERATURE must be a finite number in [0.0, 1.0].")
+        if not (16 <= self.llm_stream_max_tokens <= 512):
+            raise RuntimeError("LLM_STREAM_MAX_TOKENS must be in [16, 512].")
+        if not (256 <= self.llm_stream_max_context_chars <= 16384):
+            raise RuntimeError("LLM_STREAM_MAX_CONTEXT_CHARS must be in [256, 16384].")
+        if not (64 <= self.llm_stream_max_output_chars <= 4000):
+            raise RuntimeError("LLM_STREAM_MAX_OUTPUT_CHARS must be in [64, 4000].")
 
         if self.is_production:
             if self.enable_live_provider_tests:

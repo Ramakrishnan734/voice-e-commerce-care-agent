@@ -122,6 +122,7 @@ class SessionSnapshotMeta:
     auth_stage: str
     is_authenticated: bool
     turn_count: int
+    otp_challenge_version: Optional[str] = None
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -380,6 +381,7 @@ def validate_optimistic_commit(
     if (
         latest.auth_stage != base.auth_stage
         or latest.is_authenticated != base.is_authenticated
+        or latest.otp_challenge_version != base.otp_challenge_version
     ):
         return False, "version_conflict_auth_transition", None
     if latest.turn_count > base.turn_count:
