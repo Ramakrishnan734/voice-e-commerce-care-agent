@@ -53,6 +53,17 @@ from app.services.streaming.stt.events import (
     STTTranscriptHandoff,
 )
 from app.services.streaming.stt.router import STTProviderRouter, STTRouteDecision
+from app.services.streaming.vad import (
+    EndpointingConfig,
+    EndpointingStateMachine,
+    VADAudioRejectedEvent,
+    VADEngine,
+    VADErrorEvent,
+    VADEvent,
+    VADSpeechContinueEvent,
+    VADSpeechEndEvent,
+    VADSpeechStartEvent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +94,8 @@ class StreamingSession:
         registry: ActiveStreamRegistry,
         stt_router: Optional[STTProviderRouter] = None,
         on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
+        vad_engine: Optional[VADEngine] = None,
+        vad_config: Optional[EndpointingConfig] = None,
         max_binary_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
         max_json_message_bytes: int = MAX_JSON_MESSAGE_BYTES,
         uplink_queue_size: int = 64,
@@ -100,6 +113,15 @@ class StreamingSession:
         self.registry = registry
         self._stt_router = stt_router
         self._on_final_transcript = on_final_transcript
+        self._vad_pipeline: Optional[EndpointingStateMachine] = (
+            EndpointingStateMachine(
+                engine=vad_engine,
+                config=vad_config or EndpointingConfig(),
+                max_chunk_bytes=max_binary_payload_bytes,
+            )
+            if vad_engine is not None
+            else None
+        )
         self.max_binary_payload_bytes = max_binary_payload_bytes
         self.max_json_message_bytes = max_json_message_bytes
         self.response_mode = (
@@ -118,6 +140,8 @@ class StreamingSession:
         self._stt_turn_counter: int = 0
         self._active_stt_session: Optional[StreamingSTTSession] = None
         self._active_stt_turn_id: Optional[str] = None
+        self._active_stt_token: Optional[TurnCancellationToken] = None
+        self._active_vad_turn_id: Optional[str] = None
         self._inflight_stt_tokens: set[TurnCancellationToken] = set()
         self._pending_stt_cleanup_tokens: list[TurnCancellationToken] = []
         self._last_uplink_codec: int = CODEC_PCM_S16LE_16K
@@ -190,12 +214,30 @@ class StreamingSession:
         self._bind_log_context()
         return token
 
+    def _allocate_turn_id(self) -> str:
+        self._stt_turn_counter += 1
+        return f"turn-{self._stt_turn_counter:03d}"
+
+    def _cancel_active_stt_turn(self, reason: str) -> None:
+        """Synchronously cancel ONLY the active STT utterance without disturbing finalizing turns."""
+        stt_tok = self._active_stt_token
+        self._active_stt_session = None
+        self._active_stt_turn_id = None
+        self._active_stt_token = None
+        self._active_vad_turn_id = None
+        if stt_tok is not None:
+            self._inflight_stt_tokens.discard(stt_tok)
+            stt_tok.cancel(reason=reason)
+            self._pending_stt_cleanup_tokens.append(stt_tok)
+
     def _cancel_inflight_stt_tokens(self, reason: str) -> list[TurnCancellationToken]:
         """Synchronously cancel all in-flight STT turn tokens and detach active STT handle."""
         tokens = list(self._inflight_stt_tokens)
         self._inflight_stt_tokens.clear()
         self._active_stt_session = None
         self._active_stt_turn_id = None
+        self._active_stt_token = None
+        self._active_vad_turn_id = None
         for stt_tok in tokens:
             stt_tok.cancel(reason=reason)
             self._pending_stt_cleanup_tokens.append(stt_tok)
@@ -222,6 +264,8 @@ class StreamingSession:
         self._close_requested_reason = reason
         if emit_ended and self.state != StreamLifecycleState.ENDED:
             self.state = StreamLifecycleState.ENDED
+            if self._vad_pipeline is not None:
+                self._vad_pipeline.reset(reason)
             self._cancel_inflight_stt_tokens(reason)
             token = self.active_token
             if token is not None:
@@ -260,6 +304,8 @@ class StreamingSession:
 
         cancelled_gen = self.generation_fence.active_generation_id
         token = self.active_token
+        if self._vad_pipeline is not None:
+            self._vad_pipeline.reset(reason)
         self._cancel_inflight_stt_tokens(reason)
 
         if token is not None:
@@ -541,7 +587,7 @@ class StreamingSession:
             return await self._handle_session_config(payload)
         if event_type == "audio.input.end":
             self.turns_seen += 1
-            if self._stt_route is not None:
+            if self._stt_route is not None or self._vad_pipeline is not None:
                 self.uplink_queue.push_uplink(
                     BinaryAudioFrame(
                         version=PROTOCOL_VERSION,
@@ -649,6 +695,8 @@ class StreamingSession:
         if event_type == "session.end":
             end_reason = str(payload.get("reason") or "user_hangup")
             self.state = StreamLifecycleState.ENDED
+            if self._vad_pipeline is not None:
+                self._vad_pipeline.reset(end_reason)
             self._cancel_inflight_stt_tokens(end_reason)
             self.send_control_event(
                 "session.ended",
@@ -667,18 +715,18 @@ class StreamingSession:
         )
         return None
 
-    def _resolve_stt_route(
+    def _validate_stt_route(
         self,
         payload: dict[str, Any],
         *,
         is_start: bool,
-    ) -> bool:
-        """Resolve optional stt_provider / stt_mode through `STTProviderRouter`.
+    ) -> tuple[bool, bool, Optional[STTRouteDecision]]:
+        """Validate optional stt_provider / stt_mode without mutating `self._stt_route`.
 
-        Returns True if valid (or router absent/keyless default on start), False if error emitted.
+        Returns `(ok, should_update, decision)`.
         """
         if self._stt_router is None:
-            return True
+            return True, False, None
 
         raw_provider = payload.get("stt_provider")
         raw_mode = payload.get("stt_mode")
@@ -691,7 +739,7 @@ class StreamingSession:
                 recoverable=True,
                 retryable=False,
             )
-            return False
+            return False, False, None
         if raw_mode is not None and (not isinstance(raw_mode, str) or not raw_mode.strip()):
             self._emit_error(
                 "invalid_stt_mode",
@@ -699,10 +747,10 @@ class StreamingSession:
                 recoverable=True,
                 retryable=False,
             )
-            return False
+            return False, False, None
 
         if not is_start and not explicit:
-            return True
+            return True, False, self._stt_route
 
         try:
             decision = self._stt_router.resolve(
@@ -717,12 +765,24 @@ class StreamingSession:
                     recoverable=True,
                     retryable=False,
                 )
-                return False
+                return False, False, None
             # Keyless dev/CI default startup: keep WS usable with honest stt_provider="none"
-            self._stt_route = None
-            return True
+            return True, True, None
 
-        self._stt_route = decision
+        return True, True, decision
+
+    def _resolve_stt_route(
+        self,
+        payload: dict[str, Any],
+        *,
+        is_start: bool,
+    ) -> bool:
+        """Resolve optional stt_provider / stt_mode through `STTProviderRouter`."""
+        ok, should_update, decision = self._validate_stt_route(payload, is_start=is_start)
+        if not ok:
+            return False
+        if should_update:
+            self._stt_route = decision
         return True
 
     async def _handle_session_start(self, payload: dict[str, Any]) -> Optional[int]:
@@ -807,7 +867,7 @@ class StreamingSession:
                 "tts_provider": "none",
                 "tts_streaming": False,
                 "response_mode": self.response_mode,
-                "vad_enabled": False,
+                "vad_enabled": self._vad_pipeline is not None,
                 "max_binary_bytes": self.max_binary_payload_bytes,
                 "max_json_bytes": self.max_json_message_bytes,
                 "extensions": [],
@@ -824,29 +884,78 @@ class StreamingSession:
                     "stt_provider": stt_provider,
                     "stt_mode": stt_mode,
                     "stt_streaming": stt_streaming,
+                    "vad_enabled": self._vad_pipeline is not None,
                 },
             },
         )
         return None
 
     async def _handle_session_config(self, payload: dict[str, Any]) -> Optional[int]:
+        # Step A: Validate response_mode without mutating state.
         req_mode = payload.get("response_mode")
-        if req_mode is not None:
-            if req_mode not in _VALID_RESPONSE_MODES:
+        if req_mode is not None and req_mode not in _VALID_RESPONSE_MODES:
+            self._emit_error(
+                "invalid_response_mode",
+                "response_mode must be 'llm_stream' or 'deterministic'.",
+                recoverable=True,
+                retryable=False,
+            )
+            return None
+
+        # Step B: Validate VAD overrides without mutating state.
+        new_vad_cfg: Optional[EndpointingConfig] = None
+        vad_overrides = payload.get("vad")
+        if vad_overrides is not None:
+            if not isinstance(vad_overrides, dict):
                 self._emit_error(
-                    "invalid_response_mode",
-                    "response_mode must be 'llm_stream' or 'deterministic'.",
+                    "invalid_vad_config",
+                    "payload.vad must be an object.",
                     recoverable=True,
                     retryable=False,
                 )
                 return None
-            self.response_mode = req_mode
+            if self._vad_pipeline is None:
+                self._emit_error(
+                    "vad_disabled",
+                    "Local VAD is not enabled on this server.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+            try:
+                new_vad_cfg = self._vad_pipeline.config.with_overrides(vad_overrides)
+            except ValueError as exc:
+                self._emit_error(
+                    "invalid_vad_config",
+                    str(exc),
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+
+        # Step C: Validate optional STT route without mutating state.
         prev_route = self._stt_route
-        if not self._resolve_stt_route(payload, is_start=False):
+        ok, should_update_route, new_route = self._validate_stt_route(payload, is_start=False)
+        if not ok:
             return None
-        if self._stt_route != prev_route and self._inflight_stt_tokens:
+
+        # Step D: Commit all validated changes atomically.
+        if req_mode is not None:
+            self.response_mode = req_mode
+        vad_changed = False
+        if new_vad_cfg is not None and self._vad_pipeline is not None:
+            self._vad_pipeline.update_config(new_vad_cfg)
+            vad_changed = True
+        if should_update_route:
+            self._stt_route = new_route
+        route_changed = self._stt_route != prev_route
+        if route_changed and self._vad_pipeline is not None and not vad_changed:
+            self._vad_pipeline.reset("config_changed")
+        if (route_changed or vad_changed) and self._inflight_stt_tokens:
             self._cancel_inflight_stt_tokens("config_changed")
             await self._run_pending_stt_cleanups()
+        elif (route_changed or vad_changed):
+            self._active_vad_turn_id = None
         logger.info(
             "Streaming session config updated",
             extra={
@@ -855,6 +964,8 @@ class StreamingSession:
                     "response_mode": self.response_mode,
                     "stt_provider": self._stt_route.provider_name if self._stt_route else "none",
                     "stt_mode": self._stt_route.effective_mode if self._stt_route else "none",
+                    "vad_enabled": self._vad_pipeline is not None,
+                    "vad_changed": vad_changed,
                 },
             },
         )
@@ -925,131 +1036,285 @@ class StreamingSession:
                     },
                 )
 
+    async def _ensure_stt_session_started(
+        self,
+        route: STTRouteDecision,
+        sample_rate: int,
+        *,
+        turn_id: Optional[str] = None,
+    ) -> Optional[StreamingSTTSession]:
+        """Return the active STT session, or start a new turn session under a fresh token."""
+        if self._active_stt_session is not None:
+            return self._active_stt_session
+        if self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+            return None
+
+        resolved_turn_id = turn_id or self._allocate_turn_id()
+        stt_gen = self.generation_fence.active_generation_id
+        stt_token = TurnCancellationToken(generation_id=stt_gen)
+        stt_cfg = STTSessionConfig(
+            session_id=self.session_id,
+            turn_id=resolved_turn_id,
+            generation_id=stt_gen,
+            sample_rate=sample_rate,
+            channels=1,
+            encoding="pcm_s16le",
+        )
+        stt_session = route.provider.create_session(stt_cfg, cancel_token=stt_token)
+        self._inflight_stt_tokens.add(stt_token)
+        self._active_stt_session = stt_session
+        self._active_stt_turn_id = resolved_turn_id
+        self._active_stt_token = stt_token
+        self.active_turn_id = resolved_turn_id
+        self._bind_log_context()
+
+        start_task = self._spawn_task(
+            stt_session.start(),
+            name=f"ws-stt-start-{self.session_id}-{resolved_turn_id}",
+        )
+        stt_token.attach_task(start_task)
+        try:
+            await start_task
+        except asyncio.CancelledError:
+            self._inflight_stt_tokens.discard(stt_token)
+            if self._active_stt_session is stt_session:
+                self._active_stt_session = None
+                self._active_stt_turn_id = None
+                self._active_stt_token = None
+            await self._close_stt_session_safely(stt_session)
+            if (
+                self._cleaned_up
+                or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+                or not stt_token.is_cancelled
+            ):
+                raise
+            return None
+        except Exception as exc:
+            self._inflight_stt_tokens.discard(stt_token)
+            if self._active_stt_session is stt_session:
+                self._active_stt_session = None
+                self._active_stt_turn_id = None
+                self._active_stt_token = None
+            await self._close_stt_session_safely(stt_session)
+            if not stt_token.is_cancelled and self.state not in (
+                StreamLifecycleState.ENDED,
+                StreamLifecycleState.CLOSED,
+            ):
+                self._emit_error(
+                    "stt_start_failed",
+                    f"STT provider failed to start ({type(exc).__name__}).",
+                    recoverable=True,
+                    retryable=True,
+                )
+            return None
+
+        if (
+            stt_token.is_cancelled
+            or self._active_stt_session is not stt_session
+            or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+        ):
+            self._inflight_stt_tokens.discard(stt_token)
+            if self._active_stt_session is stt_session:
+                self._active_stt_session = None
+                self._active_stt_turn_id = None
+                self._active_stt_token = None
+            await self._close_stt_session_safely(stt_session)
+            return None
+
+        consumer_task = self._spawn_task(
+            self._consume_stt_events(
+                stt_session=stt_session,
+                turn_id=resolved_turn_id,
+                stt_gen=stt_gen,
+                stt_token=stt_token,
+                effective_mode=route.effective_mode,
+            ),
+            name=f"ws-stt-events-{self.session_id}-{resolved_turn_id}",
+        )
+        stt_token.attach_task(consumer_task)
+        return stt_session
+
+    async def _forward_stt_audio(
+        self,
+        stt_session: StreamingSTTSession,
+        pcm_bytes: bytes,
+        *,
+        is_eos: bool = False,
+        reset_vad_on_error: bool = False,
+    ) -> bool:
+        """Forward PCM16 bytes (or EOS) to `stt_session`, detaching cleanly on EOS or error."""
+        try:
+            if not stt_session.is_closed:
+                await stt_session.send_audio(pcm_bytes, is_eos=is_eos)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self._active_stt_session is stt_session:
+                self._active_stt_session = None
+                self._active_stt_turn_id = None
+                self._active_stt_token = None
+                self._active_vad_turn_id = None
+            await self._close_stt_session_safely(stt_session)
+            if reset_vad_on_error and self._vad_pipeline is not None:
+                self._vad_pipeline.reset("stt_send_error")
+            if self.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+                self._emit_error(
+                    "stt_send_failed",
+                    f"STT audio forwarding failed ({type(exc).__name__}).",
+                    recoverable=True,
+                    retryable=True,
+                )
+            return False
+
+        if is_eos and self._active_stt_session is stt_session:
+            # Detach active turn handle so a subsequent utterance can start turn-(N+1)
+            # while keeping stt_token tracked in _inflight_stt_tokens until consumer exits.
+            self._active_stt_session = None
+            self._active_stt_turn_id = None
+            self._active_stt_token = None
+        return True
+
+    async def _dispatch_vad_events(
+        self,
+        vad_events: list[VADEvent],
+        *,
+        route: Optional[STTRouteDecision],
+        sample_rate: int,
+    ) -> None:
+        """Bridge normalized VAD events to WS control envelopes and the M21 STT lifecycle."""
+        for event in vad_events:
+            if self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+                return
+            if isinstance(event, VADSpeechStartEvent):
+                utterance_turn_id = self._allocate_turn_id()
+                self._active_vad_turn_id = utterance_turn_id
+                self.active_turn_id = utterance_turn_id
+                self._bind_log_context()
+                self.send_control_event(
+                    "vad.speech_start",
+                    {
+                        "probability": round(event.probability, 4),
+                        "frame_seq": event.frame_seq,
+                        "vad_onset_ms": event.vad_onset_ms,
+                    },
+                    turn_id=utterance_turn_id,
+                )
+                if route is not None:
+                    stt_session = await self._ensure_stt_session_started(
+                        route, sample_rate, turn_id=utterance_turn_id
+                    )
+                    if stt_session is None:
+                        # Reset VAD so it does not stay stuck in SPEAKING dropping audio.
+                        if (
+                            self._vad_pipeline is not None
+                            and self.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+                        ):
+                            self._vad_pipeline.reset("stt_start_failed")
+                        self._active_vad_turn_id = None
+                        continue
+                    for preroll_chunk in event.preroll_pcm:
+                        ok = await self._forward_stt_audio(
+                            stt_session,
+                            preroll_chunk,
+                            is_eos=False,
+                            reset_vad_on_error=True,
+                        )
+                        if not ok:
+                            break
+            elif isinstance(event, VADSpeechContinueEvent):
+                stt_session = self._active_stt_session
+                if stt_session is not None:
+                    await self._forward_stt_audio(
+                        stt_session,
+                        event.pcm_bytes,
+                        is_eos=False,
+                        reset_vad_on_error=True,
+                    )
+            elif isinstance(event, VADSpeechEndEvent):
+                end_turn_id = self._active_stt_turn_id or self._active_vad_turn_id
+                self._active_vad_turn_id = None
+                if not event.is_valid_utterance:
+                    self._cancel_active_stt_turn("vad_short_utterance")
+                    await self._run_pending_stt_cleanups()
+                    continue
+                self.send_control_event(
+                    "vad.speech_end",
+                    {
+                        "speech_duration_ms": event.speech_duration_ms,
+                        "silence_duration_ms": event.silence_duration_ms,
+                        "vad_endpoint_ms": event.vad_endpoint_ms,
+                    },
+                    turn_id=end_turn_id,
+                )
+                stt_session = self._active_stt_session
+                if stt_session is not None:
+                    await self._forward_stt_audio(
+                        stt_session,
+                        event.trailing_pcm,
+                        is_eos=True,
+                        reset_vad_on_error=True,
+                    )
+            elif isinstance(event, VADAudioRejectedEvent):
+                self._emit_error(
+                    event.code,
+                    event.message,
+                    recoverable=True,
+                    retryable=True,
+                )
+            elif isinstance(event, VADErrorEvent):
+                self._cancel_active_stt_turn("vad_inference_error")
+                await self._run_pending_stt_cleanups()
+                self._emit_error(
+                    event.code,
+                    event.message,
+                    recoverable=event.recoverable,
+                    retryable=True,
+                )
+
     async def _uplink_audio_consumer_loop(self) -> None:
-        """Forward validated PCM16 uplink frames to the resolved STT provider session."""
+        """Consume validated PCM16 uplink frames via optional local VAD and M21 STT router."""
         self._bind_log_context()
         while True:
             frame = await self.uplink_queue.pop_uplink()
-            route = self._stt_route
-            if route is None:
-                continue
             if self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
                 continue
 
+            route = self._stt_route
+            vad = self._vad_pipeline
             is_eos = bool(frame.flags & FLAG_EOS)
-            stt_session = self._active_stt_session
+            sample_rate = 8000 if frame.codec == CODEC_PCM_S16LE_8K else 16000
 
-            if not frame.payload and is_eos and stt_session is None:
-                # Ignore empty EOS when no utterance session is open.
-                continue
-
-            if stt_session is None:
-                self._stt_turn_counter += 1
-                turn_id = f"turn-{self._stt_turn_counter:03d}"
-                stt_gen = self.generation_fence.active_generation_id
-                stt_token = TurnCancellationToken(generation_id=stt_gen)
-                sample_rate = 8000 if frame.codec == CODEC_PCM_S16LE_8K else 16000
-                stt_cfg = STTSessionConfig(
-                    session_id=self.session_id,
-                    turn_id=turn_id,
-                    generation_id=stt_gen,
-                    sample_rate=sample_rate,
-                    channels=1,
-                    encoding="pcm_s16le",
-                )
-                stt_session = route.provider.create_session(stt_cfg, cancel_token=stt_token)
-                self._inflight_stt_tokens.add(stt_token)
-                self._active_stt_session = stt_session
-                self._active_stt_turn_id = turn_id
-                self.active_turn_id = turn_id
-                self._bind_log_context()
-
-                start_task = self._spawn_task(
-                    stt_session.start(),
-                    name=f"ws-stt-start-{self.session_id}-{turn_id}",
-                )
-                stt_token.attach_task(start_task)
-                try:
-                    await start_task
-                except asyncio.CancelledError:
-                    self._inflight_stt_tokens.discard(stt_token)
-                    if self._active_stt_session is stt_session:
-                        self._active_stt_session = None
-                        self._active_stt_turn_id = None
-                    await self._close_stt_session_safely(stt_session)
-                    if (
-                        self._cleaned_up
-                        or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
-                        or not stt_token.is_cancelled
-                    ):
-                        raise
-                    continue
-                except Exception as exc:
-                    self._inflight_stt_tokens.discard(stt_token)
-                    if self._active_stt_session is stt_session:
-                        self._active_stt_session = None
-                        self._active_stt_turn_id = None
-                    await self._close_stt_session_safely(stt_session)
-                    if not stt_token.is_cancelled and self.state not in (
-                        StreamLifecycleState.ENDED,
-                        StreamLifecycleState.CLOSED,
-                    ):
-                        self._emit_error(
-                            "stt_start_failed",
-                            f"STT provider failed to start ({type(exc).__name__}).",
-                            recoverable=True,
-                            retryable=True,
-                        )
-                    continue
-
-                if (
-                    stt_token.is_cancelled
-                    or self._active_stt_session is not stt_session
-                    or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
-                ):
-                    self._inflight_stt_tokens.discard(stt_token)
-                    if self._active_stt_session is stt_session:
-                        self._active_stt_session = None
-                        self._active_stt_turn_id = None
-                    await self._close_stt_session_safely(stt_session)
-                    continue
-
-                consumer_task = self._spawn_task(
-                    self._consume_stt_events(
-                        stt_session=stt_session,
-                        turn_id=turn_id,
-                        stt_gen=stt_gen,
-                        stt_token=stt_token,
-                        effective_mode=route.effective_mode,
-                    ),
-                    name=f"ws-stt-events-{self.session_id}-{turn_id}",
-                )
-                stt_token.attach_task(consumer_task)
-
-            try:
-                if not stt_session.is_closed:
-                    await stt_session.send_audio(frame.payload, is_eos=is_eos)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if self._active_stt_session is stt_session:
-                    self._active_stt_session = None
-                    self._active_stt_turn_id = None
-                await self._close_stt_session_safely(stt_session)
-                if self.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
-                    self._emit_error(
-                        "stt_send_failed",
-                        f"STT audio forwarding failed ({type(exc).__name__}).",
-                        recoverable=True,
-                        retryable=True,
+            if vad is not None:
+                if frame.payload:
+                    vad_events = await vad.process_pcm(
+                        frame.payload,
+                        sample_rate=sample_rate,
+                        frame_seq=frame.seq,
+                    )
+                    await self._dispatch_vad_events(
+                        vad_events,
+                        route=route,
+                        sample_rate=sample_rate,
+                    )
+                if is_eos:
+                    eos_events = vad.flush_manual_eos()
+                    await self._dispatch_vad_events(
+                        eos_events,
+                        route=route,
+                        sample_rate=sample_rate,
                     )
                 continue
 
-            if is_eos and self._active_stt_session is stt_session:
-                # Detach active turn handle so a subsequent utterance can start turn-(N+1)
-                # while keeping stt_token tracked in _inflight_stt_tokens until consumer exits.
-                self._active_stt_session = None
-                self._active_stt_turn_id = None
+            # Disabled-VAD passthrough preserves exact M21 behavior.
+            if route is None:
+                continue
+            if not frame.payload and is_eos and self._active_stt_session is None:
+                continue
+
+            stt_session = await self._ensure_stt_session_started(route, sample_rate)
+            if stt_session is None:
+                continue
+            await self._forward_stt_audio(stt_session, frame.payload, is_eos=is_eos)
 
     async def _consume_stt_events(
         self,
@@ -1194,6 +1459,7 @@ class StreamingSession:
             if self._active_stt_session is stt_session:
                 self._active_stt_session = None
                 self._active_stt_turn_id = None
+                self._active_stt_token = None
             await self._close_stt_session_safely(stt_session)
 
     async def _heartbeat_watchdog_loop(self) -> None:
@@ -1237,6 +1503,8 @@ class StreamingSession:
         self.active_token = None
         if token is not None:
             token.cancel(reason=reason)
+        if self._vad_pipeline is not None:
+            self._vad_pipeline.close()
         self._cancel_inflight_stt_tokens(reason)
 
         current = asyncio.current_task()
@@ -1280,6 +1548,11 @@ class StreamingSession:
                             "downlink_overflow_dropped": self.downlink_queue.overflow_dropped_count,
                             "cancellations_count": self.cancellations_count,
                             "turns_seen": self.turns_seen,
+                            "vad_windows_processed": (
+                                self._vad_pipeline.windows_processed
+                                if self._vad_pipeline is not None
+                                else 0
+                            ),
                         },
                     },
                 )
@@ -1296,6 +1569,8 @@ class StreamingSessionManager:
         registry: ActiveStreamRegistry,
         stt_router: Optional[STTProviderRouter] = None,
         on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
+        vad_engine: Optional[VADEngine] = None,
+        vad_config: Optional[EndpointingConfig] = None,
         max_binary_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
         max_json_message_bytes: int = MAX_JSON_MESSAGE_BYTES,
         uplink_queue_size: int = 64,
@@ -1310,6 +1585,8 @@ class StreamingSessionManager:
         self._registry = registry
         self._stt_router = stt_router
         self._on_final_transcript = on_final_transcript
+        self._vad_engine = vad_engine
+        self._vad_config = vad_config
         self._max_binary_payload_bytes = max_binary_payload_bytes
         self._max_json_message_bytes = max_json_message_bytes
         self._uplink_queue_size = uplink_queue_size
@@ -1337,6 +1614,8 @@ class StreamingSessionManager:
             on_final_transcript=(
                 self._on_final_transcript if on_final_transcript is None else on_final_transcript
             ),
+            vad_engine=self._vad_engine,
+            vad_config=self._vad_config,
             max_binary_payload_bytes=self._max_binary_payload_bytes,
             max_json_message_bytes=self._max_json_message_bytes,
             uplink_queue_size=self._uplink_queue_size,
@@ -1369,16 +1648,17 @@ class StreamingSessionManager:
                 receive_task = asyncio.create_task(websocket.receive())
                 close_task = asyncio.create_task(stream._close_requested_event.wait())
                 try:
-                    done, pending = await asyncio.wait(
+                    done, _pending = await asyncio.wait(
                         {receive_task, close_task},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
-                    for task in (receive_task, close_task):
-                        if not task.done():
-                            task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    to_drain = [t for t in (receive_task, close_task) if not t.done()]
+                    for task in to_drain:
+                        task.cancel()
+                    if to_drain:
+                        with anyio.move_on_after(0.5, shield=True):
+                            await asyncio.gather(*to_drain, return_exceptions=True)
 
                 if close_task in done and receive_task not in done:
                     close_code = stream._close_requested_code or WS_CLOSE_NORMAL

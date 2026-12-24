@@ -37,6 +37,7 @@ from app.services.session_store import RedisSessionStore
 from app.services.streaming.lifecycle import ActiveStreamRegistry
 from app.services.streaming.session_manager import StreamingSessionManager
 from app.services.streaming.stt.router import create_stt_provider_router
+from app.services.streaming.vad import EndpointingConfig, SileroONNXVADEngine, VADEngine
 from app.services.stt import GroqWhisperSTTService, create_stt_service
 from app.services.tts import create_tts_service
 
@@ -52,6 +53,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         configure_logging(app_settings.log_level)
         app_settings.validate_security_config()
+        vad_engine: Optional[VADEngine] = None
+        vad_config: Optional[EndpointingConfig] = None
+        if app_settings.vad_enabled:
+            vad_config = EndpointingConfig.from_settings(app_settings)
+            vad_engine = SileroONNXVADEngine(
+                model_path=app_settings.vad_model_path,
+                expected_sha256=app_settings.vad_model_sha256,
+            )
         otp_delivery_service = create_otp_delivery_service(app_settings)
         engine, session_factory = create_engine_and_session_factory(app_settings.database_url)
         redis_client = create_redis_client(app_settings.redis_url)
@@ -114,6 +123,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             session_store=session_store,
             registry=active_stream_registry,
             stt_router=stt_router,
+            vad_engine=vad_engine,
+            vad_config=vad_config,
             max_binary_payload_bytes=app_settings.ws_max_binary_payload_bytes,
             max_json_message_bytes=app_settings.ws_max_json_message_bytes,
             uplink_queue_size=app_settings.ws_uplink_queue_size,
@@ -138,6 +149,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fastapi_app.state.orchestrator = orchestrator
         fastapi_app.state.stt_service = stt_service
         fastapi_app.state.stt_router = stt_router
+        fastapi_app.state.vad_engine = vad_engine
         fastapi_app.state.tts_service = tts_service
         fastapi_app.state.otp_delivery_service = otp_delivery_service
         fastapi_app.state.active_stream_registry = active_stream_registry
@@ -154,6 +166,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             yield
         finally:
             await active_stream_registry.close_all("server_shutdown")
+            if vad_engine is not None:
+                vad_engine.close()
             await close_redis_client(redis_client)
             await engine.dispose()
             logger.info("FastAPI application stopped", extra={"event": "app.shutdown"})
