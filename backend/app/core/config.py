@@ -3,9 +3,12 @@
 from functools import lru_cache
 from pathlib import Path
 import secrets
-from typing import Optional
+from typing import Any, Optional
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.live_provider_gate import parse_strict_bool_switch
 
 _ROOT_ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
 _BACKEND_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
@@ -92,6 +95,43 @@ class Settings(BaseSettings):
     elevenlabs_model_id: str = "eleven_flash_v2_5"
     tts_timeout_seconds: float = 5.0
 
+    # Streaming WebSocket (VoiceCare v2)
+    ws_max_concurrent_sessions: int = 50
+    ws_max_binary_payload_bytes: int = 65536
+    ws_max_json_message_bytes: int = 32768
+    ws_uplink_queue_size: int = 64
+    ws_downlink_queue_size: int = 128
+    ws_heartbeat_interval_seconds: float = 15.0
+    ws_idle_timeout_seconds: float = 120.0
+    ws_cancel_rate_limit_max: int = 10
+    ws_cancel_rate_limit_window_seconds: float = 5.0
+    ws_default_response_mode: str = "llm_stream"
+    ws_allow_missing_origin: Optional[bool] = None
+    streaming_session_lock_ttl_seconds: int = 5
+    streaming_session_lock_wait_seconds: float = 2.0
+
+    # Streaming STT & Provider Matrix (VoiceCare v2)
+    stt_mode: str = "auto"
+    stt_allow_batch_fallback: bool = False
+    stt_max_utterance_audio_bytes: int = 960_000
+    sarvam_api_key: Optional[str] = None
+    sarvam_stt_ws_url: str = "wss://api.sarvam.ai/speech-to-text-realtime/ws"
+    sarvam_stt_model: str = "saaras:v4"
+    sarvam_stt_language: str = "auto"
+    sarvam_stt_mode: str = "codemix"
+    sarvam_stt_stream_type: str = "fast"
+    sarvam_stt_endpointing: str = "manual"
+    sarvam_stt_connect_timeout_seconds: float = 5.0
+    sarvam_stt_final_timeout_seconds: float = 8.0
+
+    # Live Provider Verification Kill-Switch (MUST remain false by default)
+    enable_live_provider_tests: bool = False
+
+    @field_validator("enable_live_provider_tests", mode="before")
+    @classmethod
+    def _validate_live_provider_switch(cls, value: Any) -> bool:
+        return parse_strict_bool_switch(value, var_name="ENABLE_LIVE_PROVIDER_TESTS")
+
     @property
     def cors_origins_list(self) -> list[str]:
         """Return parsed list of allowed CORS origins."""
@@ -101,6 +141,13 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         """Return True when running in production environment."""
         return self.app_env.strip().lower() == "production"
+
+    @property
+    def effective_ws_allow_missing_origin(self) -> bool:
+        """Return whether WebSocket handshakes without an Origin header are permitted."""
+        if self.ws_allow_missing_origin is not None:
+            return self.ws_allow_missing_origin
+        return not self.is_production
 
     @property
     def is_dev_mock_otp_allowed(self) -> bool:
@@ -123,7 +170,72 @@ class Settings(BaseSettings):
         if provider not in ("mock", "twilio"):
             raise RuntimeError(f"Unsupported OTP_DELIVERY_PROVIDER: '{self.otp_delivery_provider}'")
 
+        response_mode = self.ws_default_response_mode.strip().lower()
+        if response_mode not in ("llm_stream", "deterministic"):
+            raise RuntimeError(
+                f"Unsupported WS_DEFAULT_RESPONSE_MODE: '{self.ws_default_response_mode}'"
+            )
+
+        stt_mode = self.stt_mode.strip().lower()
+        if stt_mode not in ("auto", "streaming", "batch"):
+            raise RuntimeError(f"Unsupported STT_MODE: '{self.stt_mode}'")
+        if self.sarvam_stt_model.strip() not in ("saaras:v4", "saaras:v3-realtime"):
+            raise RuntimeError(f"Unsupported SARVAM_STT_MODEL: '{self.sarvam_stt_model}'")
+        if self.sarvam_stt_mode.strip().lower() not in (
+            "transcribe",
+            "translate",
+            "verbatim",
+            "translit",
+            "codemix",
+        ):
+            raise RuntimeError(f"Unsupported SARVAM_STT_MODE: '{self.sarvam_stt_mode}'")
+        if self.sarvam_stt_stream_type.strip().lower() not in ("fast", "balanced", "simulated"):
+            raise RuntimeError(
+                f"Unsupported SARVAM_STT_STREAM_TYPE: '{self.sarvam_stt_stream_type}'"
+            )
+        if self.sarvam_stt_endpointing.strip().lower() not in ("manual", "vad"):
+            raise RuntimeError(
+                f"Unsupported SARVAM_STT_ENDPOINTING: '{self.sarvam_stt_endpointing}'"
+            )
+        if self.stt_max_utterance_audio_bytes < 1024:
+            raise RuntimeError("STT_MAX_UTTERANCE_AUDIO_BYTES must be >= 1024.")
+        if self.sarvam_stt_connect_timeout_seconds <= 0:
+            raise RuntimeError("SARVAM_STT_CONNECT_TIMEOUT_SECONDS must be > 0.")
+        if self.sarvam_stt_final_timeout_seconds <= 0:
+            raise RuntimeError("SARVAM_STT_FINAL_TIMEOUT_SECONDS must be > 0.")
+
+        if self.ws_max_concurrent_sessions < 1:
+            raise RuntimeError("WS_MAX_CONCURRENT_SESSIONS must be >= 1.")
+        if self.ws_max_binary_payload_bytes < 1024:
+            raise RuntimeError("WS_MAX_BINARY_PAYLOAD_BYTES must be >= 1024.")
+        if self.ws_max_json_message_bytes < 1024:
+            raise RuntimeError("WS_MAX_JSON_MESSAGE_BYTES must be >= 1024.")
+        if self.ws_uplink_queue_size < 1:
+            raise RuntimeError("WS_UPLINK_QUEUE_SIZE must be >= 1.")
+        if self.ws_downlink_queue_size < 1:
+            raise RuntimeError("WS_DOWNLINK_QUEUE_SIZE must be >= 1.")
+        if self.ws_heartbeat_interval_seconds <= 0:
+            raise RuntimeError("WS_HEARTBEAT_INTERVAL_SECONDS must be > 0.")
+        if self.ws_idle_timeout_seconds <= 0:
+            raise RuntimeError("WS_IDLE_TIMEOUT_SECONDS must be > 0.")
+        if self.ws_cancel_rate_limit_max < 1:
+            raise RuntimeError("WS_CANCEL_RATE_LIMIT_MAX must be >= 1.")
+        if self.ws_cancel_rate_limit_window_seconds <= 0:
+            raise RuntimeError("WS_CANCEL_RATE_LIMIT_WINDOW_SECONDS must be > 0.")
+        if self.streaming_session_lock_ttl_seconds < 1:
+            raise RuntimeError("STREAMING_SESSION_LOCK_TTL_SECONDS must be >= 1.")
+        if self.streaming_session_lock_wait_seconds <= 0:
+            raise RuntimeError("STREAMING_SESSION_LOCK_WAIT_SECONDS must be > 0.")
+
         if self.is_production:
+            if self.enable_live_provider_tests:
+                raise RuntimeError(
+                    "ENABLE_LIVE_PROVIDER_TESTS=true is strictly forbidden in production."
+                )
+            if self.ws_allow_missing_origin is True:
+                raise RuntimeError(
+                    "WS_ALLOW_MISSING_ORIGIN=true is strictly forbidden in production."
+                )
             if provider == "mock":
                 raise RuntimeError(
                     "Mock OTP delivery (OTP_DELIVERY_PROVIDER=mock) is strictly forbidden in production."

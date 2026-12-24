@@ -223,12 +223,11 @@ def test_create_stt_service_factory() -> None:
         create_stt_service(bad_settings)
 
 
-@pytest.mark.skipif(
-    not Settings().groq_api_key or Settings().groq_api_key == "your_groq_api_key_here",
-    reason="GROQ_API_KEY not configured for live Whisper STT test",
-)
 @pytest.mark.asyncio
 async def test_groq_whisper_live_smoke() -> None:
+    from app.core.live_provider_gate import require_live_provider
+
+    require_live_provider(provider_name="groq", api_key_env_var="GROQ_API_KEY")
     service = create_stt_service(Settings())
     wav_bytes = _make_wav_bytes(duration_seconds=0.3)
     result = await service.transcribe(wav_bytes, filename="silence.wav", content_type="audio/wav")

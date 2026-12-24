@@ -98,13 +98,11 @@ def test_create_tts_service_factory() -> None:
     assert isinstance(service, ElevenLabsTTSService)
 
 
-@pytest.mark.skipif(
-    not Settings().elevenlabs_api_key
-    or Settings().elevenlabs_api_key == "your_elevenlabs_api_key_here",
-    reason="ELEVENLABS_API_KEY not configured for live TTS test",
-)
 @pytest.mark.asyncio
 async def test_elevenlabs_tts_live_smoke() -> None:
+    from app.core.live_provider_gate import require_live_provider
+
+    require_live_provider(provider_name="elevenlabs", api_key_env_var="ELEVENLABS_API_KEY")
     service = create_tts_service(Settings())
     res = await service.synthesize("Hello from Voice Customer Care.")
     assert res.tts_fallback is False
