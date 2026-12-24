@@ -50,3 +50,7 @@ tmp/
 .vscode/
 *.swp
 *.swo
+
+# Local ML Models
+*.onnx
+backend/models/

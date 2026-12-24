@@ -1,6 +1,7 @@
 """Centralized Pydantic configuration for the Voice E-commerce Customer Care backend."""
 
 from functools import lru_cache
+import math
 from pathlib import Path
 import secrets
 from typing import Any, Optional
@@ -124,6 +125,19 @@ class Settings(BaseSettings):
     sarvam_stt_connect_timeout_seconds: float = 5.0
     sarvam_stt_final_timeout_seconds: float = 8.0
 
+    # Silero VAD ONNX & Endpointing (VoiceCare v2 M22 — opt-in fail-safe default)
+    vad_enabled: bool = False
+    vad_model_path: str = "backend/models/silero_vad.onnx"
+    vad_model_sha256: str = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+    vad_speech_threshold: float = 0.50
+    vad_neg_threshold: float = 0.35
+    vad_min_speech_ms: int = 96
+    vad_min_silence_ms: int = 544
+    vad_min_utterance_ms: int = 160
+    vad_max_utterance_ms: int = 30000
+    vad_preroll_ms: int = 256
+    vad_idle_state_reset_seconds: float = 10.0
+
     # Live Provider Verification Kill-Switch (MUST remain false by default)
     enable_live_provider_tests: bool = False
 
@@ -203,6 +217,37 @@ class Settings(BaseSettings):
             raise RuntimeError("SARVAM_STT_CONNECT_TIMEOUT_SECONDS must be > 0.")
         if self.sarvam_stt_final_timeout_seconds <= 0:
             raise RuntimeError("SARVAM_STT_FINAL_TIMEOUT_SECONDS must be > 0.")
+
+        if not math.isfinite(self.vad_speech_threshold) or not (0.0 < self.vad_speech_threshold <= 1.0):
+            raise RuntimeError("VAD_SPEECH_THRESHOLD must be a finite number in (0.0, 1.0].")
+        if not math.isfinite(self.vad_neg_threshold) or not (
+            0.0 <= self.vad_neg_threshold < self.vad_speech_threshold
+        ):
+            raise RuntimeError(
+                "VAD_NEG_THRESHOLD must be a finite number satisfying 0.0 <= VAD_NEG_THRESHOLD < VAD_SPEECH_THRESHOLD."
+            )
+        if self.vad_min_speech_ms < 32:
+            raise RuntimeError("VAD_MIN_SPEECH_MS must be >= 32.")
+        if self.vad_min_silence_ms < 32:
+            raise RuntimeError("VAD_MIN_SILENCE_MS must be >= 32.")
+        if self.vad_min_utterance_ms < self.vad_min_speech_ms:
+            raise RuntimeError("VAD_MIN_UTTERANCE_MS must be >= VAD_MIN_SPEECH_MS.")
+        if not (self.vad_min_utterance_ms <= self.vad_max_utterance_ms <= 120000):
+            raise RuntimeError(
+                "VAD_MAX_UTTERANCE_MS must satisfy VAD_MIN_UTTERANCE_MS <= max <= 120000."
+            )
+        if not (0 <= self.vad_preroll_ms <= 2000):
+            raise RuntimeError("VAD_PREROLL_MS must be in [0, 2000].")
+        if not math.isfinite(self.vad_idle_state_reset_seconds) or not (
+            0.0 < self.vad_idle_state_reset_seconds <= 3600.0
+        ):
+            raise RuntimeError("VAD_IDLE_STATE_RESET_SECONDS must be in (0, 3600].")
+        if self.vad_enabled:
+            sha = (self.vad_model_sha256 or "").strip().lower()
+            if len(sha) != 64 or not all(c in "0123456789abcdef" for c in sha):
+                raise RuntimeError(
+                    "VAD_MODEL_SHA256 must be a 64-character hex SHA-256 digest when VAD_ENABLED=true."
+                )
 
         if self.ws_max_concurrent_sessions < 1:
             raise RuntimeError("WS_MAX_CONCURRENT_SESSIONS must be >= 1.")
