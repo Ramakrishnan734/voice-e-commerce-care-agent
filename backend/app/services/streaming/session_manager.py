@@ -1,0 +1,1424 @@
+"""WebSocket streaming session lifecycle, framing dispatch, backpressure, and cleanup."""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+import logging
+import time
+from typing import Any, Optional, Protocol
+
+import anyio
+
+from app.core.logging import clear_request_context, set_stream_context
+from app.services.session_store import RedisSessionStore, SessionStoreError
+from app.services.streaming.lifecycle import (
+    ActiveStreamRegistry,
+    BoundedAudioQueue,
+    BoundedDownlinkQueue,
+    CancelRateLimiter,
+    DownlinkItem,
+    HeartbeatTracker,
+    StreamLifecycleState,
+    TurnCancellationToken,
+)
+from app.services.streaming.protocol import (
+    CODEC_PCM_S16LE_8K,
+    CODEC_PCM_S16LE_16K,
+    FLAG_EOS,
+    FRAME_UPLINK,
+    HEADER_SIZE,
+    MAX_BINARY_PAYLOAD_BYTES,
+    MAX_JSON_MESSAGE_BYTES,
+    PROTOCOL_VERSION,
+    WS_CLOSE_INTERNAL_ERROR,
+    WS_CLOSE_MESSAGE_TOO_BIG,
+    WS_CLOSE_NORMAL,
+    WS_CLOSE_POLICY_VIOLATION,
+    WS_CLOSE_SESSION_NOT_FOUND,
+    BinaryAudioFrame,
+    GenerationFence,
+    ProtocolValidationError,
+    SequenceTracker,
+    build_json_envelope,
+    pack_binary_frame,
+    unpack_binary_frame,
+    validate_json_envelope,
+)
+from app.services.streaming.stt.base import StreamingSTTSession, STTSessionConfig
+from app.services.streaming.stt.events import (
+    STTCapabilityError,
+    STTConfigurationError,
+    STTErrorEvent,
+    STTFinalTranscriptEvent,
+    STTPartialTranscriptEvent,
+    STTTranscriptHandoff,
+)
+from app.services.streaming.stt.router import STTProviderRouter, STTRouteDecision
+
+logger = logging.getLogger(__name__)
+
+_VALID_RESPONSE_MODES = frozenset({"llm_stream", "deterministic"})
+_VALID_PLAYBACK_ACK_EVENTS = frozenset(
+    {"first_audio_played", "playback_stopped", "playback_ended"}
+)
+
+
+class StreamWebSocket(Protocol):
+    """Minimal async WebSocket contract accepted by `StreamingSession`."""
+
+    async def receive(self) -> dict[str, Any]: ...
+    async def send_text(self, data: str) -> None: ...
+    async def send_bytes(self, data: bytes) -> None: ...
+    async def close(self, code: int = 1000, reason: Optional[str] = None) -> None: ...
+
+
+class StreamingSession:
+    """Owns queues, sequence/generation fencing, heartbeat, and cleanup for one WS call."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        websocket: StreamWebSocket,
+        session_store: RedisSessionStore,
+        registry: ActiveStreamRegistry,
+        stt_router: Optional[STTProviderRouter] = None,
+        on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
+        max_binary_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
+        max_json_message_bytes: int = MAX_JSON_MESSAGE_BYTES,
+        uplink_queue_size: int = 64,
+        downlink_queue_size: int = 128,
+        heartbeat_interval_seconds: float = 15.0,
+        idle_timeout_seconds: float = 120.0,
+        cancel_rate_limit_max: int = 10,
+        cancel_rate_limit_window_seconds: float = 5.0,
+        default_response_mode: str = "llm_stream",
+        start_uplink_consumer: bool = True,
+    ) -> None:
+        self.session_id = session_id
+        self.websocket = websocket
+        self.session_store = session_store
+        self.registry = registry
+        self._stt_router = stt_router
+        self._on_final_transcript = on_final_transcript
+        self.max_binary_payload_bytes = max_binary_payload_bytes
+        self.max_json_message_bytes = max_json_message_bytes
+        self.response_mode = (
+            default_response_mode if default_response_mode in _VALID_RESPONSE_MODES else "llm_stream"
+        )
+        self.start_uplink_consumer = start_uplink_consumer
+
+        self.state: StreamLifecycleState = StreamLifecycleState.CONNECTING
+        self.uplink_seq = SequenceTracker()
+        self.generation_fence = GenerationFence(initial=0)
+        self.active_token: Optional[TurnCancellationToken] = None
+        self.active_turn_id: Optional[str] = None
+        self.active_response_id: Optional[str] = None
+
+        self._stt_route: Optional[STTRouteDecision] = None
+        self._stt_turn_counter: int = 0
+        self._active_stt_session: Optional[StreamingSTTSession] = None
+        self._active_stt_turn_id: Optional[str] = None
+        self._inflight_stt_tokens: set[TurnCancellationToken] = set()
+        self._pending_stt_cleanup_tokens: list[TurnCancellationToken] = []
+        self._last_uplink_codec: int = CODEC_PCM_S16LE_16K
+        self.last_transcript_handoff: Optional[STTTranscriptHandoff] = None
+
+        self.uplink_queue = BoundedAudioQueue(maxsize=uplink_queue_size)
+        self.downlink_queue = BoundedDownlinkQueue(maxsize=downlink_queue_size)
+        self.cancel_rate_limiter = CancelRateLimiter(
+            max_cancels=cancel_rate_limit_max,
+            window_seconds=cancel_rate_limit_window_seconds,
+        )
+        self.heartbeat = HeartbeatTracker(
+            interval_seconds=heartbeat_interval_seconds,
+            idle_timeout_seconds=idle_timeout_seconds,
+        )
+
+        self.connected_at: float = time.perf_counter()
+        self._downlink_json_seq: int = 0
+        self._downlink_audio_seq: int = 0
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._cleaned_up: bool = False
+        self._close_requested_code: Optional[int] = None
+        self._close_requested_reason: Optional[str] = None
+        self._close_requested_event = asyncio.Event()
+        self._downlink_sending: bool = False
+        self._downlink_idle = asyncio.Event()
+        self._downlink_idle.set()
+
+        # Telemetry counters (never contain audio bytes or PII)
+        self.uplink_frames_received: int = 0
+        self.uplink_bytes_received: int = 0
+        self.cancellations_count: int = 0
+        self.turns_seen: int = 0
+
+    def relative_ts_ms(self) -> int:
+        return int((time.perf_counter() - self.connected_at) * 1000.0) & 0xFFFFFFFF
+
+    def _next_json_seq(self) -> int:
+        self._downlink_json_seq += 1
+        return self._downlink_json_seq
+
+    def _next_audio_seq(self) -> int:
+        self._downlink_audio_seq += 1
+        return self._downlink_audio_seq
+
+    def _bind_log_context(self) -> None:
+        set_stream_context(
+            session_id=self.session_id,
+            turn_id=self.active_turn_id,
+            response_id=self.active_response_id,
+            generation_id=self.generation_fence.active_generation_id,
+        )
+
+    @property
+    def live_task_count(self) -> int:
+        return sum(1 for t in self._tasks if not t.done())
+
+    def begin_response_generation(
+        self,
+        *,
+        turn_id: Optional[str] = None,
+        response_id: Optional[str] = None,
+    ) -> TurnCancellationToken:
+        """Advance monotonic `generation_id` and create a fresh `TurnCancellationToken`."""
+        new_gen = self.generation_fence.advance()
+        self.active_turn_id = turn_id
+        self.active_response_id = response_id
+        token = TurnCancellationToken(generation_id=new_gen)
+        self.active_token = token
+        self._bind_log_context()
+        return token
+
+    def _cancel_inflight_stt_tokens(self, reason: str) -> list[TurnCancellationToken]:
+        """Synchronously cancel all in-flight STT turn tokens and detach active STT handle."""
+        tokens = list(self._inflight_stt_tokens)
+        self._inflight_stt_tokens.clear()
+        self._active_stt_session = None
+        self._active_stt_turn_id = None
+        for stt_tok in tokens:
+            stt_tok.cancel(reason=reason)
+            self._pending_stt_cleanup_tokens.append(stt_tok)
+        return tokens
+
+    async def _run_pending_stt_cleanups(self) -> None:
+        """Run cleanups for all synchronously cancelled STT tokens exactly once."""
+        pending = list(self._pending_stt_cleanup_tokens)
+        self._pending_stt_cleanup_tokens.clear()
+        for stt_tok in pending:
+            await stt_tok.run_cleanups()
+
+    def request_close(
+        self,
+        code: int = WS_CLOSE_NORMAL,
+        reason: str = "server_close",
+        *,
+        emit_ended: bool = False,
+    ) -> None:
+        """Request graceful termination of this WebSocket stream from background/REST callers."""
+        if self._close_requested_event.is_set() or self.state == StreamLifecycleState.CLOSED:
+            return
+        self._close_requested_code = code
+        self._close_requested_reason = reason
+        if emit_ended and self.state != StreamLifecycleState.ENDED:
+            self.state = StreamLifecycleState.ENDED
+            self._cancel_inflight_stt_tokens(reason)
+            token = self.active_token
+            if token is not None:
+                token.cancel(reason=reason)
+                self.active_token = None
+            self.generation_fence.advance()
+            self.downlink_queue.purge_stale(self.generation_fence)
+            if self.downlink_queue.size == 0 and not self._downlink_sending:
+                self._downlink_idle.set()
+            self.send_control_event(
+                "session.ended",
+                {"reason": reason, "total_turns": self.turns_seen},
+            )
+        self._close_requested_event.set()
+
+    async def cancel_active_response(
+        self,
+        *,
+        reason: str = "user_stop",
+        emit_event: bool = True,
+        stage_override: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Cancel active tasks, bump generation fence, purge stale audio, and notify client."""
+        started = time.perf_counter()
+        prev_state = self.state
+        if prev_state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+            current_gen = self.generation_fence.active_generation_id
+            return {
+                "cancelled_generation_id": current_gen,
+                "active_generation_id": current_gen,
+                "reason": reason,
+                "cancelled_at_stage": "closed",
+                "purged_downlink_items": 0,
+                "cancel_propagation_ms": 0.0,
+            }
+
+        cancelled_gen = self.generation_fence.active_generation_id
+        token = self.active_token
+        self._cancel_inflight_stt_tokens(reason)
+
+        if token is not None:
+            token.cancel(reason=reason)
+            self.active_token = None
+
+        new_gen = self.generation_fence.advance()
+        purged = self.downlink_queue.purge_stale(self.generation_fence)
+        if self.downlink_queue.size == 0 and not self._downlink_sending:
+            self._downlink_idle.set()
+        self.cancellations_count += 1
+
+        if stage_override is not None:
+            stage = stage_override
+        elif prev_state == StreamLifecycleState.SPEAKING:
+            stage = "playback"
+        elif prev_state == StreamLifecycleState.PROCESSING:
+            stage = "llm"
+        else:
+            stage = "idle"
+
+        if prev_state in (StreamLifecycleState.SPEAKING, StreamLifecycleState.PROCESSING):
+            self.state = StreamLifecycleState.INTERRUPTING
+
+        if token is not None:
+            await token.run_cleanups()
+        await self._run_pending_stt_cleanups()
+
+        cancel_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        payload = {
+            "cancelled_generation_id": cancelled_gen,
+            "active_generation_id": new_gen,
+            "reason": reason,
+            "cancelled_at_stage": stage,
+            "purged_downlink_items": purged,
+            "cancel_propagation_ms": cancel_ms,
+        }
+
+        if emit_event and self.state not in (StreamLifecycleState.CLOSED, StreamLifecycleState.ENDED):
+            self.send_control_event(
+                "response.interrupted",
+                payload,
+                turn_id=self.active_turn_id,
+                response_id=self.active_response_id,
+                generation_id=new_gen,
+                fenced=False,
+            )
+            if self.state == StreamLifecycleState.INTERRUPTING:
+                self.state = StreamLifecycleState.LISTENING
+
+        self._bind_log_context()
+        logger.info(
+            "Streaming response cancelled",
+            extra={
+                "event": "ws.response_cancelled",
+                "data": {
+                    "reason": reason,
+                    "cancelled_generation_id": cancelled_gen,
+                    "active_generation_id": new_gen,
+                    "purged_downlink_items": purged,
+                    "cancel_propagation_ms": cancel_ms,
+                },
+            },
+        )
+        return payload
+
+    def send_control_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        turn_id: Optional[str] = None,
+        response_id: Optional[str] = None,
+        generation_id: Optional[int] = None,
+        fenced: bool = False,
+        cancel_token: Optional[TurnCancellationToken] = None,
+    ) -> bool:
+        """Build and enqueue a v2.0 JSON control event onto the bounded downlink queue."""
+        env_gen = (
+            self.generation_fence.active_generation_id
+            if generation_id is None
+            else generation_id
+        )
+        raw = build_json_envelope(
+            event_type=event_type,
+            session_id=self.session_id,
+            turn_id=turn_id,
+            response_id=response_id,
+            generation_id=env_gen,
+            seq=self._next_json_seq(),
+            ts_ms=self.relative_ts_ms(),
+            payload=payload,
+            max_bytes=self.max_json_message_bytes,
+        )
+        fence_gen = env_gen if fenced else None
+        enqueued = self.downlink_queue.enqueue(
+            DownlinkItem(
+                generation_id=fence_gen,
+                is_binary=False,
+                data=raw,
+                cancel_token=cancel_token,
+            ),
+            self.generation_fence,
+        )
+        if enqueued:
+            self._downlink_idle.clear()
+        return enqueued
+
+    def send_audio_chunk(
+        self,
+        *,
+        codec: int,
+        payload: bytes,
+        generation_id: int,
+        flags: int = 0x00,
+    ) -> bool:
+        """Pack and enqueue a generation-fenced downlink binary audio chunk."""
+        if not self.generation_fence.allows(generation_id):
+            self.downlink_queue.stale_dropped_count += 1
+            return False
+        raw = pack_binary_frame(
+            frame_type=0x02,
+            codec=codec,
+            generation_id=generation_id,
+            seq=self._next_audio_seq(),
+            ts_ms=self.relative_ts_ms(),
+            payload=payload,
+            flags=flags,
+            max_payload_bytes=self.max_binary_payload_bytes,
+        )
+        enqueued = self.downlink_queue.enqueue(
+            DownlinkItem(generation_id=generation_id, is_binary=True, data=raw),
+            self.generation_fence,
+        )
+        if enqueued:
+            self._downlink_idle.clear()
+        return enqueued
+
+    def _emit_error(self, code: str, message: str, *, recoverable: bool, retryable: bool) -> None:
+        self.send_control_event(
+            "session.error",
+            {
+                "code": code,
+                "message": message,
+                "recoverable": recoverable,
+                "retryable": retryable,
+            },
+        )
+
+    async def handle_binary_message(self, raw_bytes: bytes) -> Optional[int]:
+        """Validate and ingest one uplink binary audio frame.
+
+        Returns an optional fatal WS close code (`1008`/`1009`), or `None` to remain open.
+        """
+        self._bind_log_context()
+        self.heartbeat.touch()
+
+        if len(raw_bytes) > HEADER_SIZE + self.max_binary_payload_bytes:
+            self._emit_error(
+                "payload_too_large",
+                f"Binary frame exceeds maximum payload size of {self.max_binary_payload_bytes} bytes.",
+                recoverable=False,
+                retryable=False,
+            )
+            return WS_CLOSE_MESSAGE_TOO_BIG
+
+        try:
+            frame = unpack_binary_frame(
+                raw_bytes, max_payload_bytes=self.max_binary_payload_bytes
+            )
+        except ProtocolValidationError as exc:
+            logger.warning(
+                "Rejected invalid binary audio frame",
+                extra={"event": "ws.invalid_binary_frame", "data": {"code": exc.code}},
+            )
+            if exc.code == "unsupported_version":
+                self._emit_error(exc.code, exc.message, recoverable=False, retryable=False)
+                return WS_CLOSE_POLICY_VIOLATION
+            if exc.code == "payload_too_large":
+                self._emit_error(exc.code, exc.message, recoverable=False, retryable=False)
+                return WS_CLOSE_MESSAGE_TOO_BIG
+            self._emit_error(exc.code, exc.message, recoverable=True, retryable=True)
+            return None
+
+        if frame.frame_type != FRAME_UPLINK:
+            self._emit_error(
+                "invalid_frame_type",
+                "Client binary frames must use AUDIO_UPLINK (0x01).",
+                recoverable=True,
+                retryable=False,
+            )
+            return None
+
+        if not self.uplink_seq.observe(frame.seq):
+            logger.warning(
+                "Dropped duplicate or out-of-order uplink audio frame",
+                extra={
+                    "event": "ws.out_of_order_frame",
+                    "data": {
+                        "seq": frame.seq,
+                        "expected_seq": self.uplink_seq.expected_seq,
+                        "out_of_order_total": self.uplink_seq.out_of_order_count,
+                    },
+                },
+            )
+            return None
+
+        if self.uplink_seq.last_gap_size > 0:
+            logger.warning(
+                "Detected uplink audio sequence gap",
+                extra={
+                    "event": "ws.sequence_gap",
+                    "data": {
+                        "seq": frame.seq,
+                        "gap_size": self.uplink_seq.last_gap_size,
+                        "dropped_total": self.uplink_seq.dropped_count,
+                    },
+                },
+            )
+
+        self._last_uplink_codec = frame.codec
+        accepted, dropped_oldest = self.uplink_queue.push_uplink(frame)
+        if dropped_oldest or not accepted:
+            logger.warning(
+                "Uplink audio queue backpressure triggered",
+                extra={
+                    "event": "ws.uplink_backpressure",
+                    "data": {
+                        "accepted": accepted,
+                        "dropped_oldest": dropped_oldest,
+                        "dropped_total": self.uplink_queue.dropped_backpressure_count,
+                    },
+                },
+            )
+
+        self.uplink_frames_received += 1
+        self.uplink_bytes_received += len(frame.payload)
+        return None
+
+    async def handle_text_message(self, raw_text: str) -> Optional[int]:
+        """Validate and dispatch one JSON control envelope.
+
+        Returns an optional WS close code, or `None` to remain open.
+        """
+        self._bind_log_context()
+        self.heartbeat.touch()
+
+        try:
+            env = validate_json_envelope(raw_text, max_bytes=self.max_json_message_bytes)
+        except ProtocolValidationError as exc:
+            logger.warning(
+                "Rejected invalid JSON control envelope",
+                extra={"event": "ws.invalid_json_frame", "data": {"code": exc.code}},
+            )
+            if exc.code == "json_too_large":
+                self._emit_error(exc.code, exc.message, recoverable=False, retryable=False)
+                return WS_CLOSE_MESSAGE_TOO_BIG
+            if exc.code == "unsupported_version":
+                self._emit_error(exc.code, exc.message, recoverable=False, retryable=False)
+                return WS_CLOSE_POLICY_VIOLATION
+            self._emit_error(exc.code, exc.message, recoverable=True, retryable=True)
+            return None
+
+        if env["session_id"] != self.session_id:
+            self._emit_error(
+                "session_mismatch",
+                "Control envelope session_id does not match stream path.",
+                recoverable=False,
+                retryable=False,
+            )
+            return WS_CLOSE_POLICY_VIOLATION
+
+        event_type = env["type"]
+        payload = env["payload"]
+
+        if event_type == "session.start":
+            return await self._handle_session_start(payload)
+        if event_type == "session.config":
+            return await self._handle_session_config(payload)
+        if event_type == "audio.input.end":
+            self.turns_seen += 1
+            if self._stt_route is not None:
+                self.uplink_queue.push_uplink(
+                    BinaryAudioFrame(
+                        version=PROTOCOL_VERSION,
+                        frame_type=FRAME_UPLINK,
+                        codec=self._last_uplink_codec,
+                        flags=FLAG_EOS,
+                        generation_id=0,
+                        seq=0,
+                        ts_ms=self.relative_ts_ms(),
+                        payload=b"",
+                    )
+                )
+            logger.info(
+                "Audio input endpoint received",
+                extra={
+                    "event": "ws.audio_input_end",
+                    "data": {
+                        "reason": str(payload.get("reason") or "manual_stop"),
+                        "turns_seen": self.turns_seen,
+                    },
+                },
+            )
+            return None
+        if event_type == "response.cancel":
+            target_gen = payload.get("target_generation_id")
+            if target_gen is not None and (
+                not isinstance(target_gen, int)
+                or isinstance(target_gen, bool)
+                or target_gen < 0
+            ):
+                self._emit_error(
+                    "invalid_payload",
+                    "response.cancel.target_generation_id must be a non-negative integer.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+            if not self.cancel_rate_limiter.allow():
+                logger.warning(
+                    "Ignored excess response.cancel request",
+                    extra={"event": "ws.cancel_rate_limited"},
+                )
+                self._emit_error(
+                    "cancel_rate_limited",
+                    "Too many cancellation requests; please slow down.",
+                    recoverable=True,
+                    retryable=True,
+                )
+                return None
+            if (
+                target_gen is not None
+                and target_gen > 0
+                and target_gen < self.generation_fence.active_generation_id
+            ):
+                logger.info(
+                    "Ignored stale response.cancel request",
+                    extra={
+                        "event": "ws.stale_cancel_ignored",
+                        "data": {
+                            "target_generation_id": target_gen,
+                            "active_generation_id": self.generation_fence.active_generation_id,
+                        },
+                    },
+                )
+                return None
+            reason = str(payload.get("reason") or "user_stop")
+            await self.cancel_active_response(reason=reason, emit_event=True)
+            return None
+        if event_type == "metrics.playback_ack":
+            ack_event = payload.get("event")
+            if ack_event not in _VALID_PLAYBACK_ACK_EVENTS:
+                self._emit_error(
+                    "invalid_payload",
+                    "metrics.playback_ack.event must be first_audio_played, playback_stopped, or playback_ended.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+            logger.info(
+                "Client playback ack received",
+                extra={
+                    "event": "ws.playback_ack",
+                    "data": {
+                        "ack_event": ack_event,
+                        "ack_generation_id": payload.get("generation_id"),
+                        "client_ts_ms": payload.get("client_ts_ms"),
+                    },
+                },
+            )
+            return None
+        if event_type == "ping":
+            self.send_control_event(
+                "pong",
+                {
+                    "client_ts_ms": payload.get("client_ts_ms"),
+                    "server_ts_ms": self.relative_ts_ms(),
+                },
+            )
+            return None
+        if event_type == "pong":
+            client_ts = payload.get("client_ts_ms")
+            if isinstance(client_ts, int) and not isinstance(client_ts, bool):
+                self.heartbeat.record_pong(client_ts, self.relative_ts_ms())
+            return None
+        if event_type == "session.end":
+            end_reason = str(payload.get("reason") or "user_hangup")
+            self.state = StreamLifecycleState.ENDED
+            self._cancel_inflight_stt_tokens(end_reason)
+            self.send_control_event(
+                "session.ended",
+                {
+                    "reason": end_reason,
+                    "total_turns": self.turns_seen,
+                },
+            )
+            return WS_CLOSE_NORMAL
+
+        self._emit_error(
+            "unsupported_event_type",
+            f"Unsupported control event type: '{event_type}'.",
+            recoverable=True,
+            retryable=False,
+        )
+        return None
+
+    def _resolve_stt_route(
+        self,
+        payload: dict[str, Any],
+        *,
+        is_start: bool,
+    ) -> bool:
+        """Resolve optional stt_provider / stt_mode through `STTProviderRouter`.
+
+        Returns True if valid (or router absent/keyless default on start), False if error emitted.
+        """
+        if self._stt_router is None:
+            return True
+
+        raw_provider = payload.get("stt_provider")
+        raw_mode = payload.get("stt_mode")
+        explicit = raw_provider is not None or raw_mode is not None
+
+        if raw_provider is not None and (not isinstance(raw_provider, str) or not raw_provider.strip()):
+            self._emit_error(
+                "invalid_stt_provider",
+                "stt_provider must be a non-empty string.",
+                recoverable=True,
+                retryable=False,
+            )
+            return False
+        if raw_mode is not None and (not isinstance(raw_mode, str) or not raw_mode.strip()):
+            self._emit_error(
+                "invalid_stt_mode",
+                "stt_mode must be 'auto', 'streaming', or 'batch'.",
+                recoverable=True,
+                retryable=False,
+            )
+            return False
+
+        if not is_start and not explicit:
+            return True
+
+        try:
+            decision = self._stt_router.resolve(
+                requested_provider=raw_provider,
+                requested_mode=raw_mode,  # type: ignore[arg-type]
+            )
+        except (STTCapabilityError, STTConfigurationError) as exc:
+            if explicit or not is_start:
+                self._emit_error(
+                    exc.code,
+                    exc.message,
+                    recoverable=True,
+                    retryable=False,
+                )
+                return False
+            # Keyless dev/CI default startup: keep WS usable with honest stt_provider="none"
+            self._stt_route = None
+            return True
+
+        self._stt_route = decision
+        return True
+
+    async def _handle_session_start(self, payload: dict[str, Any]) -> Optional[int]:
+        req_mode = payload.get("response_mode")
+        if req_mode is not None:
+            if req_mode not in _VALID_RESPONSE_MODES:
+                self._emit_error(
+                    "invalid_response_mode",
+                    "response_mode must be 'llm_stream' or 'deterministic'.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+            self.response_mode = req_mode
+
+        audio_cfg = payload.get("audio")
+        if audio_cfg is not None:
+            if not isinstance(audio_cfg, dict):
+                self._emit_error(
+                    "invalid_audio_config",
+                    "payload.audio must be an object.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+            sr = audio_cfg.get("sample_rate", 16000)
+            ch = audio_cfg.get("channels", 1)
+            enc = audio_cfg.get("encoding", "pcm_s16le")
+            if sr != 16000 or ch != 1 or enc != "pcm_s16le":
+                self._emit_error(
+                    "unsupported_audio_format",
+                    "Uplink audio must be 16000 Hz mono pcm_s16le.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+
+        if not self._resolve_stt_route(payload, is_start=True):
+            return None
+
+        try:
+            session_state = await self.session_store.get_session(self.session_id)
+        except SessionStoreError:
+            self._emit_error(
+                "session_store_unavailable",
+                "Session store unavailable.",
+                recoverable=False,
+                retryable=True,
+            )
+            return WS_CLOSE_INTERNAL_ERROR
+
+        if session_state is None or session_state.status != "active":
+            self._emit_error(
+                "session_not_found",
+                "Session not found or expired.",
+                recoverable=False,
+                retryable=False,
+            )
+            return WS_CLOSE_SESSION_NOT_FOUND
+
+        route = self._stt_route
+        stt_provider = route.provider_name if route is not None else "none"
+        stt_mode = route.effective_mode if route is not None else "none"
+        stt_streaming = bool(
+            route is not None
+            and route.effective_mode == "streaming"
+            and route.capabilities.supports_streaming_input
+        )
+        stt_fallback_used = route.fallback_used if route is not None else False
+
+        self.state = StreamLifecycleState.READY
+        # Honest capabilities: streaming=true only when a real streaming STT provider is active.
+        self.send_control_event(
+            "session.ready",
+            {
+                "active_generation_id": self.generation_fence.active_generation_id,
+                "state_version": session_state.state_version,
+                "stt_provider": stt_provider,
+                "stt_streaming": stt_streaming,
+                "stt_mode": stt_mode,
+                "stt_fallback_used": stt_fallback_used,
+                "tts_provider": "none",
+                "tts_streaming": False,
+                "response_mode": self.response_mode,
+                "vad_enabled": False,
+                "max_binary_bytes": self.max_binary_payload_bytes,
+                "max_json_bytes": self.max_json_message_bytes,
+                "extensions": [],
+            },
+        )
+        self.state = StreamLifecycleState.LISTENING
+        logger.info(
+            "Streaming session ready",
+            extra={
+                "event": "ws.session_ready",
+                "data": {
+                    "state_version": session_state.state_version,
+                    "response_mode": self.response_mode,
+                    "stt_provider": stt_provider,
+                    "stt_mode": stt_mode,
+                    "stt_streaming": stt_streaming,
+                },
+            },
+        )
+        return None
+
+    async def _handle_session_config(self, payload: dict[str, Any]) -> Optional[int]:
+        req_mode = payload.get("response_mode")
+        if req_mode is not None:
+            if req_mode not in _VALID_RESPONSE_MODES:
+                self._emit_error(
+                    "invalid_response_mode",
+                    "response_mode must be 'llm_stream' or 'deterministic'.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+            self.response_mode = req_mode
+        prev_route = self._stt_route
+        if not self._resolve_stt_route(payload, is_start=False):
+            return None
+        if self._stt_route != prev_route and self._inflight_stt_tokens:
+            self._cancel_inflight_stt_tokens("config_changed")
+            await self._run_pending_stt_cleanups()
+        logger.info(
+            "Streaming session config updated",
+            extra={
+                "event": "ws.session_config",
+                "data": {
+                    "response_mode": self.response_mode,
+                    "stt_provider": self._stt_route.provider_name if self._stt_route else "none",
+                    "stt_mode": self._stt_route.effective_mode if self._stt_route else "none",
+                },
+            },
+        )
+        return None
+
+    def _spawn_task(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def start_background_tasks(self) -> None:
+        """Start tracked downlink sender, heartbeat watchdog, and optional uplink STT consumer."""
+        self._spawn_task(self._downlink_sender_loop(), name=f"ws-down-{self.session_id}")
+        self._spawn_task(self._heartbeat_watchdog_loop(), name=f"ws-hb-{self.session_id}")
+        if self.start_uplink_consumer:
+            self._spawn_task(
+                self._uplink_audio_consumer_loop(),
+                name=f"ws-up-{self.session_id}",
+            )
+
+    async def _downlink_sender_loop(self) -> None:
+        self._bind_log_context()
+        while True:
+            item = await self.downlink_queue.pop()
+            self._downlink_sending = True
+            try:
+                # Final fence + cancel-token check immediately prior to wire write
+                if item.cancel_token is not None and item.cancel_token.is_cancelled:
+                    self.downlink_queue.stale_dropped_count += 1
+                    continue
+                if item.generation_id is not None and not self.generation_fence.allows(
+                    item.generation_id
+                ):
+                    self.downlink_queue.stale_dropped_count += 1
+                    continue
+                if item.is_binary:
+                    await self.websocket.send_bytes(bytes(item.data))
+                else:
+                    await self.websocket.send_text(str(item.data))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.request_close(WS_CLOSE_NORMAL, "downlink_send_error")
+                logger.warning(
+                    "Downlink send stopped due to closed or failed socket",
+                    extra={
+                        "event": "ws.downlink_send_stopped",
+                        "data": {"error_type": type(exc).__name__},
+                    },
+                )
+                return
+            finally:
+                self._downlink_sending = False
+                if self.downlink_queue.size == 0:
+                    self._downlink_idle.set()
+
+    async def _close_stt_session_safely(self, stt_session: StreamingSTTSession) -> None:
+        with anyio.CancelScope(shield=True):
+            try:
+                await stt_session.close()
+            except Exception as exc:
+                logger.warning(
+                    "STT session close failed",
+                    extra={
+                        "event": "ws.stt_close_error",
+                        "data": {"error_type": type(exc).__name__},
+                    },
+                )
+
+    async def _uplink_audio_consumer_loop(self) -> None:
+        """Forward validated PCM16 uplink frames to the resolved STT provider session."""
+        self._bind_log_context()
+        while True:
+            frame = await self.uplink_queue.pop_uplink()
+            route = self._stt_route
+            if route is None:
+                continue
+            if self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+                continue
+
+            is_eos = bool(frame.flags & FLAG_EOS)
+            stt_session = self._active_stt_session
+
+            if not frame.payload and is_eos and stt_session is None:
+                # Ignore empty EOS when no utterance session is open.
+                continue
+
+            if stt_session is None:
+                self._stt_turn_counter += 1
+                turn_id = f"turn-{self._stt_turn_counter:03d}"
+                stt_gen = self.generation_fence.active_generation_id
+                stt_token = TurnCancellationToken(generation_id=stt_gen)
+                sample_rate = 8000 if frame.codec == CODEC_PCM_S16LE_8K else 16000
+                stt_cfg = STTSessionConfig(
+                    session_id=self.session_id,
+                    turn_id=turn_id,
+                    generation_id=stt_gen,
+                    sample_rate=sample_rate,
+                    channels=1,
+                    encoding="pcm_s16le",
+                )
+                stt_session = route.provider.create_session(stt_cfg, cancel_token=stt_token)
+                self._inflight_stt_tokens.add(stt_token)
+                self._active_stt_session = stt_session
+                self._active_stt_turn_id = turn_id
+                self.active_turn_id = turn_id
+                self._bind_log_context()
+
+                start_task = self._spawn_task(
+                    stt_session.start(),
+                    name=f"ws-stt-start-{self.session_id}-{turn_id}",
+                )
+                stt_token.attach_task(start_task)
+                try:
+                    await start_task
+                except asyncio.CancelledError:
+                    self._inflight_stt_tokens.discard(stt_token)
+                    if self._active_stt_session is stt_session:
+                        self._active_stt_session = None
+                        self._active_stt_turn_id = None
+                    await self._close_stt_session_safely(stt_session)
+                    if (
+                        self._cleaned_up
+                        or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+                        or not stt_token.is_cancelled
+                    ):
+                        raise
+                    continue
+                except Exception as exc:
+                    self._inflight_stt_tokens.discard(stt_token)
+                    if self._active_stt_session is stt_session:
+                        self._active_stt_session = None
+                        self._active_stt_turn_id = None
+                    await self._close_stt_session_safely(stt_session)
+                    if not stt_token.is_cancelled and self.state not in (
+                        StreamLifecycleState.ENDED,
+                        StreamLifecycleState.CLOSED,
+                    ):
+                        self._emit_error(
+                            "stt_start_failed",
+                            f"STT provider failed to start ({type(exc).__name__}).",
+                            recoverable=True,
+                            retryable=True,
+                        )
+                    continue
+
+                if (
+                    stt_token.is_cancelled
+                    or self._active_stt_session is not stt_session
+                    or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+                ):
+                    self._inflight_stt_tokens.discard(stt_token)
+                    if self._active_stt_session is stt_session:
+                        self._active_stt_session = None
+                        self._active_stt_turn_id = None
+                    await self._close_stt_session_safely(stt_session)
+                    continue
+
+                consumer_task = self._spawn_task(
+                    self._consume_stt_events(
+                        stt_session=stt_session,
+                        turn_id=turn_id,
+                        stt_gen=stt_gen,
+                        stt_token=stt_token,
+                        effective_mode=route.effective_mode,
+                    ),
+                    name=f"ws-stt-events-{self.session_id}-{turn_id}",
+                )
+                stt_token.attach_task(consumer_task)
+
+            try:
+                if not stt_session.is_closed:
+                    await stt_session.send_audio(frame.payload, is_eos=is_eos)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self._active_stt_session is stt_session:
+                    self._active_stt_session = None
+                    self._active_stt_turn_id = None
+                await self._close_stt_session_safely(stt_session)
+                if self.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+                    self._emit_error(
+                        "stt_send_failed",
+                        f"STT audio forwarding failed ({type(exc).__name__}).",
+                        recoverable=True,
+                        retryable=True,
+                    )
+                continue
+
+            if is_eos and self._active_stt_session is stt_session:
+                # Detach active turn handle so a subsequent utterance can start turn-(N+1)
+                # while keeping stt_token tracked in _inflight_stt_tokens until consumer exits.
+                self._active_stt_session = None
+                self._active_stt_turn_id = None
+
+    async def _consume_stt_events(
+        self,
+        *,
+        stt_session: StreamingSTTSession,
+        turn_id: str,
+        stt_gen: int,
+        stt_token: TurnCancellationToken,
+        effective_mode: str,
+    ) -> None:
+        """Normalize provider STT events into v2.0 control envelopes and final handoff."""
+        self._bind_log_context()
+        emitted_final = False
+        try:
+            async for event in stt_session.events():
+                if (
+                    stt_token.is_cancelled
+                    or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+                    or stt_gen != self.generation_fence.active_generation_id
+                ):
+                    logger.info(
+                        "Suppressed stale STT event",
+                        extra={
+                            "event": "ws.stale_stt_event_suppressed",
+                            "data": {
+                                "turn_id": turn_id,
+                                "stt_generation_id": stt_gen,
+                                "active_generation_id": self.generation_fence.active_generation_id,
+                                "stt_event_type": event.event_type,
+                            },
+                        },
+                    )
+                    break
+
+                fenced = stt_gen >= 1
+                if isinstance(event, STTPartialTranscriptEvent):
+                    self.send_control_event(
+                        "transcript.partial",
+                        {
+                            "text": event.text,
+                            "provider": event.provider,
+                            "latency_ms": event.latency_ms,
+                            "is_sanitized": event.is_sanitized,
+                        },
+                        turn_id=turn_id,
+                        generation_id=stt_gen,
+                        fenced=fenced,
+                        cancel_token=stt_token,
+                    )
+                elif isinstance(event, STTFinalTranscriptEvent):
+                    if emitted_final:
+                        logger.info(
+                            "Ignored duplicate final STT transcript",
+                            extra={
+                                "event": "ws.duplicate_stt_final_ignored",
+                                "data": {"turn_id": turn_id, "provider": event.provider},
+                            },
+                        )
+                        continue
+                    emitted_final = True
+                    final_payload: dict[str, Any] = {
+                        "text": event.text,
+                        "language": event.language,
+                        "duration_seconds": event.duration_seconds,
+                        "is_valid": event.is_valid,
+                        "stt_ms": event.stt_ms,
+                        "is_sanitized": event.is_sanitized,
+                    }
+                    if event.failure_reason is not None:
+                        final_payload["failure_reason"] = event.failure_reason
+                    self.send_control_event(
+                        "transcript.final",
+                        final_payload,
+                        turn_id=turn_id,
+                        generation_id=stt_gen,
+                        fenced=fenced,
+                        cancel_token=stt_token,
+                    )
+                    handoff = STTTranscriptHandoff(
+                        session_id=self.session_id,
+                        turn_id=turn_id,
+                        generation_id=stt_gen,
+                        provider=event.provider,
+                        mode=effective_mode,  # type: ignore[arg-type]
+                        text=event.text,
+                        is_valid=event.is_valid,
+                        language=event.language,
+                        duration_seconds=event.duration_seconds,
+                        stt_ms=event.stt_ms,
+                        failure_reason=event.failure_reason,
+                    )
+                    self.last_transcript_handoff = handoff
+                    logger.info(
+                        "Final STT transcript handoff ready",
+                        extra={
+                            "event": "ws.stt_final_handoff",
+                            "data": {
+                                "turn_id": turn_id,
+                                "provider": event.provider,
+                                "mode": effective_mode,
+                                "is_valid": event.is_valid,
+                                "stt_ms": event.stt_ms,
+                            },
+                        },
+                    )
+                    if (
+                        self._on_final_transcript is not None
+                        and not stt_token.is_cancelled
+                        and stt_gen == self.generation_fence.active_generation_id
+                        and self.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+                    ):
+                        await self._on_final_transcript(handoff)
+                elif isinstance(event, STTErrorEvent):
+                    self._emit_error(
+                        event.code,
+                        event.message,
+                        recoverable=event.recoverable,
+                        retryable=event.retryable,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not stt_token.is_cancelled and self.state not in (
+                StreamLifecycleState.ENDED,
+                StreamLifecycleState.CLOSED,
+            ):
+                logger.warning(
+                    "STT event consumer failed",
+                    extra={
+                        "event": "ws.stt_consumer_error",
+                        "data": {"turn_id": turn_id, "error_type": type(exc).__name__},
+                    },
+                )
+                self._emit_error(
+                    "stt_stream_error",
+                    f"STT event processing failed ({type(exc).__name__}).",
+                    recoverable=True,
+                    retryable=True,
+                )
+        finally:
+            self._inflight_stt_tokens.discard(stt_token)
+            if self._active_stt_session is stt_session:
+                self._active_stt_session = None
+                self._active_stt_turn_id = None
+            await self._close_stt_session_safely(stt_session)
+
+    async def _heartbeat_watchdog_loop(self) -> None:
+        self._bind_log_context()
+        poll_sleep = max(0.05, min(self.heartbeat.interval_seconds / 2.0, 1.0))
+        while True:
+            await asyncio.sleep(poll_sleep)
+            if self.heartbeat.is_idle_expired():
+                logger.info(
+                    "Streaming session idle timeout reached",
+                    extra={"event": "ws.idle_timeout"},
+                )
+                self.request_close(WS_CLOSE_NORMAL, "idle_timeout")
+                try:
+                    await self.websocket.close(code=WS_CLOSE_NORMAL, reason="Idle Timeout")
+                except Exception:
+                    pass
+                return
+            if self.heartbeat.should_send_ping():
+                self.heartbeat.mark_ping_sent()
+                self.send_control_event("ping", {"server_ts_ms": self.relative_ts_ms()})
+
+    async def drain_downlink(self, timeout: float = 0.25) -> None:
+        """Briefly allow pending unfenced control frames to flush prior to WS close."""
+        if self.downlink_queue.size == 0 and not self._downlink_sending:
+            return
+        try:
+            await asyncio.wait_for(self._downlink_idle.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+
+    async def cleanup(self, reason: str = "disconnect") -> None:
+        """Idempotently cancel tasks, clear queues, unregister handle, and log summary."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        self.state = StreamLifecycleState.CLOSED
+
+        # Synchronous, cancellation-proof teardown runs first (zero awaits).
+        token = self.active_token
+        self.active_token = None
+        if token is not None:
+            token.cancel(reason=reason)
+        self._cancel_inflight_stt_tokens(reason)
+
+        current = asyncio.current_task()
+        to_cancel = [t for t in list(self._tasks) if t is not current and not t.done()]
+        for task in to_cancel:
+            task.cancel()
+        self._tasks.clear()
+
+        self.uplink_queue.clear()
+        self.downlink_queue.clear()
+        self._downlink_idle.set()
+        self.registry.unregister_nowait(self.session_id, self)
+
+        with anyio.CancelScope(shield=True):
+            try:
+                if token is not None:
+                    await token.run_cleanups()
+                await self._run_pending_stt_cleanups()
+                if to_cancel:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*to_cancel, return_exceptions=True),
+                            timeout=1.0,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+            finally:
+                self._bind_log_context()
+                logger.info(
+                    "Streaming session closed",
+                    extra={
+                        "event": "ws.session_closed",
+                        "data": {
+                            "reason": reason,
+                            "uplink_frames_received": self.uplink_frames_received,
+                            "uplink_bytes_received": self.uplink_bytes_received,
+                            "dropped_seq_gaps": self.uplink_seq.dropped_count,
+                            "out_of_order_dropped": self.uplink_seq.out_of_order_count,
+                            "uplink_backpressure_dropped": self.uplink_queue.dropped_backpressure_count,
+                            "downlink_stale_dropped": self.downlink_queue.stale_dropped_count,
+                            "downlink_overflow_dropped": self.downlink_queue.overflow_dropped_count,
+                            "cancellations_count": self.cancellations_count,
+                            "turns_seen": self.turns_seen,
+                        },
+                    },
+                )
+                clear_request_context()
+
+
+class StreamingSessionManager:
+    """Factory and connection loop coordinator for VoiceCare v2 WebSocket streams."""
+
+    def __init__(
+        self,
+        *,
+        session_store: RedisSessionStore,
+        registry: ActiveStreamRegistry,
+        stt_router: Optional[STTProviderRouter] = None,
+        on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
+        max_binary_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
+        max_json_message_bytes: int = MAX_JSON_MESSAGE_BYTES,
+        uplink_queue_size: int = 64,
+        downlink_queue_size: int = 128,
+        heartbeat_interval_seconds: float = 15.0,
+        idle_timeout_seconds: float = 120.0,
+        cancel_rate_limit_max: int = 10,
+        cancel_rate_limit_window_seconds: float = 5.0,
+        default_response_mode: str = "llm_stream",
+    ) -> None:
+        self._session_store = session_store
+        self._registry = registry
+        self._stt_router = stt_router
+        self._on_final_transcript = on_final_transcript
+        self._max_binary_payload_bytes = max_binary_payload_bytes
+        self._max_json_message_bytes = max_json_message_bytes
+        self._uplink_queue_size = uplink_queue_size
+        self._downlink_queue_size = downlink_queue_size
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._cancel_rate_limit_max = cancel_rate_limit_max
+        self._cancel_rate_limit_window_seconds = cancel_rate_limit_window_seconds
+        self._default_response_mode = default_response_mode
+
+    def create_session(
+        self,
+        *,
+        session_id: str,
+        websocket: StreamWebSocket,
+        start_uplink_consumer: bool = True,
+        on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
+    ) -> StreamingSession:
+        return StreamingSession(
+            session_id=session_id,
+            websocket=websocket,
+            session_store=self._session_store,
+            registry=self._registry,
+            stt_router=self._stt_router,
+            on_final_transcript=(
+                self._on_final_transcript if on_final_transcript is None else on_final_transcript
+            ),
+            max_binary_payload_bytes=self._max_binary_payload_bytes,
+            max_json_message_bytes=self._max_json_message_bytes,
+            uplink_queue_size=self._uplink_queue_size,
+            downlink_queue_size=self._downlink_queue_size,
+            heartbeat_interval_seconds=self._heartbeat_interval_seconds,
+            idle_timeout_seconds=self._idle_timeout_seconds,
+            cancel_rate_limit_max=self._cancel_rate_limit_max,
+            cancel_rate_limit_window_seconds=self._cancel_rate_limit_window_seconds,
+            default_response_mode=self._default_response_mode,
+            start_uplink_consumer=start_uplink_consumer,
+        )
+
+    async def run_connection(self, stream: StreamingSession, websocket: StreamWebSocket) -> None:
+        """Run the WebSocket receive loop with deterministic teardown in `finally`."""
+        close_code: Optional[int] = None
+        close_reason = "disconnect"
+        stream._bind_log_context()
+        stream.start_background_tasks()
+        try:
+            while True:
+                if stream._close_requested_event.is_set():
+                    close_code = stream._close_requested_code or WS_CLOSE_NORMAL
+                    close_reason = stream._close_requested_reason or "server_close"
+                    await stream.drain_downlink(timeout=0.25)
+                    try:
+                        await websocket.close(code=close_code)
+                    except Exception:
+                        pass
+                    break
+                receive_task = asyncio.create_task(websocket.receive())
+                close_task = asyncio.create_task(stream._close_requested_event.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {receive_task, close_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (receive_task, close_task):
+                        if not task.done():
+                            task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+                if close_task in done and receive_task not in done:
+                    close_code = stream._close_requested_code or WS_CLOSE_NORMAL
+                    close_reason = stream._close_requested_reason or "server_close"
+                    await stream.drain_downlink(timeout=0.25)
+                    try:
+                        await websocket.close(code=close_code)
+                    except Exception:
+                        pass
+                    break
+
+                message = receive_task.result()
+                msg_type = message.get("type")
+                if msg_type == "websocket.disconnect":
+                    close_reason = stream._close_requested_reason or "client_disconnect"
+                    break
+                if message.get("bytes") is not None:
+                    close_code = await stream.handle_binary_message(message["bytes"])
+                elif message.get("text") is not None:
+                    close_code = await stream.handle_text_message(message["text"])
+                if close_code is not None:
+                    close_reason = f"close_{close_code}"
+                    await stream.drain_downlink(timeout=0.25)
+                    try:
+                        await websocket.close(code=close_code)
+                    except Exception:
+                        pass
+                    break
+        except asyncio.CancelledError:
+            close_reason = "cancelled"
+            raise
+        except Exception as exc:
+            close_reason = "internal_error"
+            logger.exception(
+                "Unhandled WebSocket stream error",
+                extra={"event": "ws.unhandled_error", "data": {"error": str(exc)}},
+            )
+            try:
+                await websocket.close(code=WS_CLOSE_INTERNAL_ERROR, reason="Internal Error")
+            except Exception:
+                pass
+        finally:
+            await stream.cleanup(reason=close_reason)

@@ -17,8 +17,8 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **All 17 / 17 Engineering Milestones + Comprehensive 5-Phase QA Audit Completed & Locally Verified *(AWS EC2 Cloud Deployment & Live Twilio SMS Not Yet Executed)***
-- **Last Updated:** `2026-12-10`
+- **Current Overall Status:** **VoiceCare v1: `17 / 17` + QA Audit Complete (`origin/main` `f3723c9`) | VoiceCare v2: `4 / 18` Milestones Complete (`M18`–`M21` Streaming STT Abstraction, Provider Router & Live Verification Kill-Switch Verified)**
+- **Last Updated:** `2026-12-23`
 
 ---
 
@@ -57,23 +57,42 @@
 | 16 | Backend OTP Auth Flow, Endpoints & Authz Enforcement | Completed | [16-otp-backend-flow.md](milestones/16-otp-backend-flow.md) | 2-step stateless OTP `AuthAgent`, `otp_pending_guard` spoken-OTP/bypass defense, `POST /auth/otp/verify` & `/resend`, dev-only `GET /dev/otp/{id}`, strict anti-enumeration, unauth `order.track` redaction, 11 security tests (`100 passed, 0 skipped`) |
 | 17 | React 6-Digit OTP Keypad UI & Full E2E Verification | Completed | [17-otp-frontend-and-e2e.md](milestones/17-otp-frontend-and-e2e.md) | `OtpVerificationCard.jsx` 6-box typed OTP keypad, `otpHelpers.js`, `voiceApi.js` OTP helpers, `import.meta.env.DEV`-only mock badge (tree-shaken in prod), `14/14` Vitest, clean `vite build`, `0` prod npm vulns, `100/100` backend pytest, 5 live voice+OTP E2E scenarios, and desktop/mobile browser check passed |
 
+### C.2 VoiceCare v2 Milestone Tracker (`Full-Duplex Streaming & Indic Benchmark`, `4 / 18` = `22.22%`)
+
+| Milestone No. | Milestone | Status | Milestone Documentation | Completion Evidence |
+|---|---|---|---|---|
+| 18 | Streaming Architecture Analysis (Phase 0) | Completed | [18-streaming-architecture-analysis.md](milestones/18-streaming-architecture-analysis.md) | Full v1 audit (zero app code edits), dual-mode LLM discovery, Medium-tier Gemini-only & specialized-agent allocation plan, Dec 2026 provider doc matrix vs VM key status |
+| 19 | Streaming Protocol v2.0 & Session Lock-Split Design | Completed | [19-streaming-protocol-and-session-design.md](milestones/19-streaming-protocol-and-session-design.md) | Normative [STREAMING_PROTOCOL.md](STREAMING_PROTOCOL.md), 16-byte BE binary header + JSON schemas, Tier 1/2 LLM policy, 4-layer barge-in, 3-phase Redis lock split + Lua CAS; v1 baseline re-verified (`110 passed, 1 skipped` BE; `24 passed` FE) + `42` M19 spec tests passing (`152 passed, 1 skipped` total) |
+| 20 | WebSocket Audio Ingestion & Session Manager | Completed | [20-websocket-audio-ingestion.md](milestones/20-websocket-audio-ingestion.md) | `protocol.py`, `session_store.py` (`state_version` + `_SAVE_SESSION_CAS_LUA` + shielded lock release), `lifecycle.py` (`TurnCancellationToken`, bounded queues, `ActiveStreamRegistry`), `session_manager.py`, `WS /api/v1/sessions/{id}/stream`, `config.py` + `logging.py` 4-ID `ContextVar`s & redaction; Phase 8 independent review fixes verified (`180 passed, 1 skipped` BE; `24 passed` FE) |
+| 21 | Streaming STT Abstraction & Provider Router | Completed | [21-streaming-stt-abstraction-and-provider-router.md](milestones/21-streaming-stt-abstraction-and-provider-router.md) | `live_provider_gate.py` (`ENABLE_LIVE_PROVIDER_TESTS=false` two-level kill-switch), `stt/{events,base,router}.py`, Tier A `providers/sarvam.py` (`saaras:v4` WSS), Tier B `providers/groq_whisper.py` (batch wrapper), `session_manager.py` STT consumer + `_pending_stt_cleanup_tokens` + `STTTranscriptHandoff`, `main.py` v1 REST coexistence; Phase 7 review fixes verified (`213 passed, 4 skipped` BE; `24 passed` FE; zero live calls) |
+| 22 | Silero VAD (ONNX) & Endpointing | Pending | — | Ready to start next |
+| 23 | Grounded LLM Token Streaming (`GroqResponseStreamer`) | Pending | — | — |
+| 24 | Sentence/Clause Buffer & Streaming TTS | Pending | — | — |
+| 25 | Full-Duplex Barge-In & Cancellation Propagation | Pending | — | — |
+| 26 | Browser AudioWorklet & Web Audio Queue Management | Pending | — | — |
+| 27 | Live Latency Waterfall Instrumentation | Pending | — | — |
+| 28 | Pluggable Provider Adapter Matrix | Pending | — | — |
+| 29 | Tamil-English / Tanglish Evaluation Dataset | Pending | — | — |
+| 30 | 50-Call Benchmark Runner & Cost Model | Pending | — | — |
+| 31 | Performance & Latency Optimization | Pending | — | — |
+| 32 | Security & Concurrency Hardening | Pending | — | — |
+| 33 | Regression & End-to-End Testing | Pending | — | — |
+| 34 | HTTPS / WSS Deployment | Pending | — | — |
+| 35 | Portfolio Demo & Final Readiness | Pending | — | — |
+
 ---
 
 ## D. Current Development Position
 
-- **Current Phase:** Comprehensive QA Audit, Defect Remediation & Regression Verification (Completed; Local & Docker Verification Complete — Cloud Deployment Pending User Approval)
-- **Current Milestone:** `17 — React 6-Digit OTP Keypad UI & Full E2E Verification` (Completed) + `Comprehensive QA Audit` ([QA_TEST_REPORT.md](QA_TEST_REPORT.md))
-- **Already Implemented:**
-  - Monorepo on `main` synchronized with GitHub `origin/main` and clean secret audit (`.env` gitignored).
-  - Architecture, API, database, deployment, QA audit, and complete milestone documentation (`docs/00`–`03`, `API_REFERENCE.md`, `DATABASE_SCHEMA.md`, `DEPLOYMENT_AWS_EC2.md`, `QA_TEST_REPORT.md`, `README.md`, and `docs/milestones/01`–`17`).
-  - Backend FastAPI + Python 3.12 (`backend/`): fail-fast security config (`Settings.validate_security_config()`), JSON logging with PII/OTP redaction, Pydantic v2 contracts, PostgreSQL 4-table schema (`customers.is_phone_verified`, `orders`, `complaints`, `refunds`) + idempotent seeder, async Redis client, `GET /health`.
-  - Input & Output Voice Pipelines: Groq Whisper STT (`whisper-large-v3-turbo`) with bounded `max_audio_bytes + 1` upload reads and silence/confidence/hallucination gates + ElevenLabs TTS (`eleven_flash_v2_5`, voice Sarah) with graceful text fallback (`POST /api/v1/sessions/{id}/voice`).
-  - Single-Writer LangGraph Orchestrator & Redis Session Store: `RedisSessionStore` (`1800s` sliding TTL, per-session mutex `lock:session:{id}`, cross-session HMAC rate-limit counters), pure-LLM `GroqIntentClassifier` (`qwen/qwen3.8-27b`), `otp_pending_guard`, graceful DB error handling across OTP verify/resend (`DEF-02`), and post-OTP auto-resume.
-  - Stateless Sub-Agents & Row-Locked Repositories: `AuthAgent` (typed-only ASCII `^[0-9]{6}$` HMAC OTP, anti-enumeration decoy challenges, cooldown/resend/lockout), `OrderAgent` (unauthenticated `order.track` backend field redaction, advisory-locked refund ID allocation `SA-01`, atomic cancel+refund, 7-day return window), `ComplaintAgent` (`CMP-XXXX` sequence, `FOR UPDATE` serialized duplicate block `DEF-01`), and `RefundAgent` (SLA-gated escalation).
-  - React Light Minimal SaaS Frontend (`frontend/`): WCAG 2.1 AA `--accent: #4A5DE4` (`5.28:1`, `DEF-06`), animated state-reactive `VoiceOrb`, `Header`, `CallControls`, `OtpVerificationCard` (6-box typed keypad + `import.meta.env.DEV`-only mock badge tree-shaken in production), `SupportContextStrip`, `ConversationTranscript` (`prefers-reduced-motion` aware scroll, `DEF-07`), `useVoiceRecorder` (`mediaDevices` guard & concurrent start lock, `DEF-05`), `App.jsx` (`callTokenRef` + `AbortController` race guard, `DEF-04`), `voiceApi.js`, and `otpHelpers.js`.
-  - Comprehensive QA Audit & Regression Suites ([QA_TEST_REPORT.md](QA_TEST_REPORT.md), fix commit `a2f6935`): **`167 / 171`** test cases passed (`100.00%` of executed; `4` honestly blocked: `3` `webview_browser` live OTP DOM limits + `1` AWS/Twilio out of scope), **`111 / 111`** backend pytest passing, **`24 / 24`** frontend Vitest passing, controlled concurrency up to `20` users (`100` reqs, `0` errors, `p95=76.65ms`), and rebuilt 4-container Docker Compose & container-level production fail-fast guards verified.
+- **Current Phase:** VoiceCare v2 — Phase 3 Complete (Streaming STT Abstraction, Provider Router & Live Verification Kill-Switch Verified)
+- **Current Milestone:** `21 — Streaming STT Abstraction & Provider Router` (Completed)
+- **Already Implemented (v1 Baseline Preserved Intact):**
+  - Monorepo on `main` synchronized with GitHub `origin/main` (`f3723c9`) and clean secret audit (`.env` gitignored).
+  - Architecture, API, database, deployment, QA audit, and complete milestone documentation (`docs/00`–`03`, `API_REFERENCE.md`, `DATABASE_SCHEMA.md`, `DEPLOYMENT_AWS_EC2.md`, `QA_TEST_REPORT.md`, `README.md`, and `docs/milestones/01`–`21`).
+  - VoiceCare v1 verified baseline intact (14 v1 test files, `24 passed` FE; live external provider tests now fail-safe skipped under `ENABLE_LIVE_PROVIDER_TESTS=false`).
+  - VoiceCare v2 Phase 0–3 deliverables: [18-streaming-architecture-analysis.md](milestones/18-streaming-architecture-analysis.md), [STREAMING_PROTOCOL.md](STREAMING_PROTOCOL.md), [19-streaming-protocol-and-session-design.md](milestones/19-streaming-protocol-and-session-design.md), [20-websocket-audio-ingestion.md](milestones/20-websocket-audio-ingestion.md), [21-streaming-stt-abstraction-and-provider-router.md](milestones/21-streaming-stt-abstraction-and-provider-router.md), `backend/app/core/live_provider_gate.py`, `backend/app/services/streaming/` (`protocol.py`, `lifecycle.py`, `session_manager.py`, `stt/`), `backend/app/api/routes/ws_voice.py`, Redis `state_version` + `_SAVE_SESSION_CAS_LUA`, typed `ws_*` / `stt_*` / `sarvam_stt_*` config + `ENABLE_LIVE_PROVIDER_TESTS=false` + 4-ID `ContextVar` logging (**`213 passed, 4 skipped`** total backend pytest with all 4 live provider tests skipped; **`24 passed`** frontend Vitest).
 - **Remaining in Current Milestone:** None.
-- **Immediate Next Action:** Optionally test live microphone-to-keypad interaction in the browser (`http://127.0.0.1:5173`) and deploy to AWS EC2 with TLS + Twilio credentials when approved.
+- **Immediate Next Action:** Review Milestone 21 (and decide whether to commit M18–M21) before beginning **Milestone 22 — Silero VAD (ONNX) & Endpointing**.
 
 ---
 
@@ -128,6 +147,7 @@
 - [01-project-analysis.md](01-project-analysis.md) — Phase 1 complete system analysis
 - [02-architecture-finalization.md](02-architecture-finalization.md) — Phase 2 gap resolutions, DB schema, contracts, and LangGraph topology
 - [03-implementation-roadmap.md](03-implementation-roadmap.md) — Phase 3 17-milestone roadmap (baseline 01–14 + OTP security upgrade 15–17)
+- [STREAMING_PROTOCOL.md](STREAMING_PROTOCOL.md) — Normative VoiceCare v2.0 Hybrid Binary + JSON WebSocket protocol, barge-in cancellation, and Redis lock-split CAS spec
 - [API_REFERENCE.md](API_REFERENCE.md) — Complete REST endpoint and `VoiceTurnResponse` reference
 - [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md) — PostgreSQL ER diagram, constraints, business rules, and seeded mock dataset
 - [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) — Production AWS EC2 Docker Compose deployment runbook
@@ -150,11 +170,12 @@
   ```bash
   cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
   ```
-- **4. Run test suites:** backend `111 passed, 0 skipped` (with `.env` API keys); frontend `24 passed`:
+- **4. Run test suites:** backend `213 passed, 4 skipped` (`ENABLE_LIVE_PROVIDER_TESTS=false` by default skips all 4 live external provider tests with zero API calls); frontend `24 passed`:
   ```bash
   cd backend && .venv/bin/pytest -v
   cd frontend && npm install && npm test
   ```
+  *Live external provider smoke tests (`test_groq_whisper_live_smoke`, `test_elevenlabs_tts_live_smoke`, `test_sarvam_realtime_stt_live_smoke`, `test_groq_batch_streaming_adapter_live_smoke`) are strictly opt-in and require both `ENABLE_LIVE_PROVIDER_TESTS=true` and the provider's API key (see [21-streaming-stt-abstraction-and-provider-router.md](milestones/21-streaming-stt-abstraction-and-provider-router.md)).*
 - **4b. Run the frontend (needs backend on :8000):**
   ```bash
   cd frontend && npm run dev   # http://127.0.0.1:5173
@@ -167,7 +188,7 @@
 
 - **6. Full-stack local Docker Compose (with `.env.example` `APP_ENV=development` & `OTP_DELIVERY_PROVIDER=mock`):**
   ```bash
-  cp .env.example .env   # add real GROQ_API_KEY and ELEVENLABS_API_KEY
+  cp .env.example .env   # add real GROQ_API_KEY and ELEVENLABS_API_KEY (keep ENABLE_LIVE_PROVIDER_TESTS=false)
   docker compose up -d --build
   ```
   *For production (`APP_ENV=production`), set `OTP_DELIVERY_PROVIDER=twilio`, a 32+ char `OTP_SECRET_KEY`, and `TWILIO_*` credentials per [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md).*
@@ -176,5 +197,6 @@
 
 ## J. Next Steps
 
-1. All 17 engineering milestones and the Comprehensive 5-Phase QA Audit (`167/171` passed, `0` failed, `4` honestly blocked; `111/111` backend, `24/24` frontend, 4-container Docker Compose + production startup guards) are complete (`100.00%`).
-2. Cloud deployment on AWS EC2 with TLS and live Twilio SMS remains optional and unexecuted; follow [DEPLOYMENT_AWS_EC2.md](DEPLOYMENT_AWS_EC2.md) when approved.
+1. VoiceCare v1 (`17 / 17` + QA Audit) remains intact and verified (`24 passed` FE; v1 backend suite passes inside the `213 passed, 4 skipped` run with live provider tests gated off).
+2. VoiceCare v2 `M18`–`M21` (architecture analysis, [STREAMING_PROTOCOL.md](STREAMING_PROTOCOL.md), binary framing, Redis Lua CAS + shielded lock release, lifecycle primitives, `StreamingSessionManager`, `WS /api/v1/sessions/{id}/stream`, streaming STT abstraction, `STTProviderRouter`, Tier A Sarvam Saaras v4 adapter, Tier B Groq Whisper batch adapter, and `ENABLE_LIVE_PROVIDER_TESTS=false` kill-switch) are complete (`4 / 18` = `22.22%`).
+3. Awaiting review of M21 (and optional commit of M18–M21) before beginning **Milestone 22 — Silero VAD (ONNX) & Endpointing**.

@@ -15,6 +15,7 @@ from app.api.routes.dev_otp import router as dev_otp_router
 from app.api.routes.health import router as health_router
 from app.api.routes.sessions import router as sessions_router
 from app.api.routes.voice import router as voice_router
+from app.api.routes.ws_voice import router as ws_voice_router
 from app.core.config import Settings, get_settings
 from app.core.logging import (
     clear_request_context,
@@ -33,7 +34,10 @@ from app.repositories import (
 from app.services.otp import create_otp_delivery_service
 from app.services.redis_client import close_redis_client, create_redis_client
 from app.services.session_store import RedisSessionStore
-from app.services.stt import create_stt_service
+from app.services.streaming.lifecycle import ActiveStreamRegistry
+from app.services.streaming.session_manager import StreamingSessionManager
+from app.services.streaming.stt.router import create_stt_provider_router
+from app.services.stt import GroqWhisperSTTService, create_stt_service
 from app.services.tts import create_tts_service
 
 logger = logging.getLogger(__name__)
@@ -91,8 +95,35 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             },
             otp_delivery=otp_delivery_service,
         )
-        stt_service = create_stt_service(app_settings)
+        stt_provider_norm = app_settings.stt_provider.strip().lower()
+        if stt_provider_norm in ("sarvam", "auto"):
+            stt_service = create_stt_service(
+                app_settings.model_copy(update={"stt_provider": "groq"})
+            )
+        else:
+            stt_service = create_stt_service(app_settings)
         tts_service = create_tts_service(app_settings)
+        stt_router = create_stt_provider_router(
+            app_settings,
+            groq_stt_service=stt_service if isinstance(stt_service, GroqWhisperSTTService) else None,
+        )
+        active_stream_registry = ActiveStreamRegistry(
+            max_concurrent_sessions=app_settings.ws_max_concurrent_sessions
+        )
+        streaming_session_manager = StreamingSessionManager(
+            session_store=session_store,
+            registry=active_stream_registry,
+            stt_router=stt_router,
+            max_binary_payload_bytes=app_settings.ws_max_binary_payload_bytes,
+            max_json_message_bytes=app_settings.ws_max_json_message_bytes,
+            uplink_queue_size=app_settings.ws_uplink_queue_size,
+            downlink_queue_size=app_settings.ws_downlink_queue_size,
+            heartbeat_interval_seconds=app_settings.ws_heartbeat_interval_seconds,
+            idle_timeout_seconds=app_settings.ws_idle_timeout_seconds,
+            cancel_rate_limit_max=app_settings.ws_cancel_rate_limit_max,
+            cancel_rate_limit_window_seconds=app_settings.ws_cancel_rate_limit_window_seconds,
+            default_response_mode=app_settings.ws_default_response_mode.strip().lower(),
+        )
 
         fastapi_app.state.settings = app_settings
         fastapi_app.state.db_engine = engine
@@ -106,8 +137,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fastapi_app.state.refund_repository = refund_repository
         fastapi_app.state.orchestrator = orchestrator
         fastapi_app.state.stt_service = stt_service
+        fastapi_app.state.stt_router = stt_router
         fastapi_app.state.tts_service = tts_service
         fastapi_app.state.otp_delivery_service = otp_delivery_service
+        fastapi_app.state.active_stream_registry = active_stream_registry
+        fastapi_app.state.streaming_session_manager = streaming_session_manager
 
         logger.info(
             "FastAPI application started",
@@ -119,6 +153,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         try:
             yield
         finally:
+            await active_stream_registry.close_all("server_shutdown")
             await close_redis_client(redis_client)
             await engine.dispose()
             logger.info("FastAPI application stopped", extra={"event": "app.shutdown"})
@@ -154,6 +189,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     fastapi_app.include_router(health_router)
     fastapi_app.include_router(sessions_router, prefix=app_settings.api_v1_prefix)
     fastapi_app.include_router(voice_router, prefix=app_settings.api_v1_prefix)
+    fastapi_app.include_router(ws_voice_router, prefix=app_settings.api_v1_prefix)
     fastapi_app.include_router(auth_router, prefix=app_settings.api_v1_prefix)
     if app_settings.is_dev_mock_otp_allowed:
         fastapi_app.include_router(dev_otp_router, prefix=app_settings.api_v1_prefix)

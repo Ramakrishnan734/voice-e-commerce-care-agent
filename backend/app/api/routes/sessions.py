@@ -77,6 +77,10 @@ async def delete_session(session_id: str, request: Request) -> SessionDeleteResp
     if otp_delivery is not None:
         otp_delivery.clear_dev_otp(session_id)
 
+    registry = getattr(request.app.state, "active_stream_registry", None)
+    if registry is not None:
+        await registry.close_session(session_id, reason="session_deleted")
+
     return SessionDeleteResponse(
         session_id=session_id,
         deleted=True,

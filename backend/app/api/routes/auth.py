@@ -63,6 +63,10 @@ async def verify_session_otp(
             detail="Session store unavailable.",
         ) from exc
 
+    registry = getattr(request.app.state, "active_stream_registry", None)
+    if registry is not None:
+        await registry.cancel_session(session_id, reason="otp_submitted")
+
     latencies.update(orch_result.latency_ms)
 
     return await _build_voice_response(
@@ -111,6 +115,10 @@ async def resend_session_otp(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Session store unavailable.",
         ) from exc
+
+    registry = getattr(request.app.state, "active_stream_registry", None)
+    if registry is not None:
+        await registry.cancel_session(session_id, reason="otp_submitted")
 
     latencies.update(orch_result.latency_ms)
 
