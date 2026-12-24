@@ -94,6 +94,7 @@ class StreamingSession:
         registry: ActiveStreamRegistry,
         stt_router: Optional[STTProviderRouter] = None,
         on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
+        response_coordinator: Optional[Any] = None,
         vad_engine: Optional[VADEngine] = None,
         vad_config: Optional[EndpointingConfig] = None,
         max_binary_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
@@ -113,6 +114,7 @@ class StreamingSession:
         self.registry = registry
         self._stt_router = stt_router
         self._on_final_transcript = on_final_transcript
+        self._response_coordinator = response_coordinator
         self._vad_pipeline: Optional[EndpointingStateMachine] = (
             EndpointingStateMachine(
                 engine=vad_engine,
@@ -138,6 +140,8 @@ class StreamingSession:
 
         self._stt_route: Optional[STTRouteDecision] = None
         self._stt_turn_counter: int = 0
+        self._response_counter: int = 0
+        self._counted_turn_ids: set[str] = set()
         self._active_stt_session: Optional[StreamingSTTSession] = None
         self._active_stt_turn_id: Optional[str] = None
         self._active_stt_token: Optional[TurnCancellationToken] = None
@@ -163,6 +167,7 @@ class StreamingSession:
         self._downlink_audio_seq: int = 0
         self._tasks: set[asyncio.Task[Any]] = set()
         self._cleaned_up: bool = False
+        self._draining_for_close: bool = False
         self._close_requested_code: Optional[int] = None
         self._close_requested_reason: Optional[str] = None
         self._close_requested_event = asyncio.Event()
@@ -217,6 +222,136 @@ class StreamingSession:
     def _allocate_turn_id(self) -> str:
         self._stt_turn_counter += 1
         return f"turn-{self._stt_turn_counter:03d}"
+
+    def _allocate_response_id(self) -> str:
+        self._response_counter += 1
+        return f"resp-{self._response_counter:03d}"
+
+    def detach_active_token(self, token: TurnCancellationToken) -> None:
+        """Clear `active_token` only if it still refers to `token`."""
+        if self.active_token is token:
+            self.active_token = None
+
+    def begin_goodbye_drain(self, token: TurnCancellationToken) -> None:
+        """Lock out new turn supersession while draining goodbye response frames (M3)."""
+        self._draining_for_close = True
+        self.detach_active_token(token)
+
+    def mark_turn_counted(self, turn_id: Optional[str]) -> None:
+        """Count a logical user turn once without double-counting VAD and manual EOS."""
+        if not turn_id:
+            return
+        if turn_id not in self._counted_turn_ids:
+            self._counted_turn_ids.add(turn_id)
+            self.turns_seen += 1
+
+    def _dispatch_response_handoff(self, handoff: STTTranscriptHandoff) -> None:
+        """Synchronously supersede any prior response and spawn the new response task (zero awaits)."""
+        if self._response_coordinator is None or self._draining_for_close:
+            return
+        if self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+            return
+
+        prev_token = self.active_token
+        if prev_token is not None and not prev_token.is_cancelled:
+            prev_state = self.state
+            cancelled_gen = self.generation_fence.active_generation_id
+            prev_turn_id = self.active_turn_id
+            prev_response_id = self.active_response_id
+            prev_token.cancel(reason="new_turn")
+            self.active_token = None
+            new_fence_gen = self.generation_fence.advance()
+            purged = self.downlink_queue.purge_stale(self.generation_fence)
+            if self.downlink_queue.size == 0 and not self._downlink_sending:
+                self._downlink_idle.set()
+            self.cancellations_count += 1
+            stage = (
+                "playback"
+                if prev_state == StreamLifecycleState.SPEAKING
+                else "llm"
+                if prev_state == StreamLifecycleState.PROCESSING
+                else "idle"
+            )
+            self.send_control_event(
+                "response.interrupted",
+                {
+                    "cancelled_generation_id": cancelled_gen,
+                    "active_generation_id": new_fence_gen,
+                    "reason": "new_turn",
+                    "cancelled_at_stage": stage,
+                    "purged_downlink_items": purged,
+                    "cancel_propagation_ms": 0.0,
+                },
+                turn_id=prev_turn_id,
+                response_id=prev_response_id,
+                generation_id=new_fence_gen,
+                fenced=False,
+            )
+        else:
+            prev_token = None
+
+        response_id = self._allocate_response_id()
+        new_token = self.begin_response_generation(
+            turn_id=handoff.turn_id,
+            response_id=response_id,
+        )
+        self.state = StreamLifecycleState.PROCESSING
+        task = self._spawn_task(
+            self._run_response_turn(
+                handoff=handoff,
+                response_id=response_id,
+                token=new_token,
+                prev_token=prev_token,
+            ),
+            name=f"ws-resp-{self.session_id}-{response_id}",
+        )
+        new_token.attach_task(task)
+
+    async def _run_response_turn(
+        self,
+        *,
+        handoff: STTTranscriptHandoff,
+        response_id: str,
+        token: TurnCancellationToken,
+        prev_token: Optional[TurnCancellationToken],
+    ) -> None:
+        coordinator = self._response_coordinator
+        try:
+            if prev_token is not None:
+                await prev_token.run_cleanups()
+            if coordinator is None or token.is_cancelled:
+                return
+            await coordinator.handle_transcript_handoff(
+                session=self,
+                handoff=handoff,
+                response_id=response_id,
+                token=token,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not token.is_cancelled and self.state not in (
+                StreamLifecycleState.ENDED,
+                StreamLifecycleState.CLOSED,
+            ):
+                logger.exception(
+                    "Response coordinator task failed",
+                    extra={
+                        "event": "ws.response_task_error",
+                        "data": {"response_id": response_id, "error_type": type(exc).__name__},
+                    },
+                )
+                self._emit_error(
+                    "response_internal_error",
+                    f"Response processing failed ({type(exc).__name__}).",
+                    recoverable=True,
+                    retryable=True,
+                )
+        finally:
+            await token.run_cleanups()
+            self.detach_active_token(token)
+            if self.state == StreamLifecycleState.PROCESSING and not token.is_cancelled:
+                self.state = StreamLifecycleState.LISTENING
 
     def _cancel_active_stt_turn(self, reason: str) -> None:
         """Synchronously cancel ONLY the active STT utterance without disturbing finalizing turns."""
@@ -287,6 +422,7 @@ class StreamingSession:
         reason: str = "user_stop",
         emit_event: bool = True,
         stage_override: Optional[str] = None,
+        cancel_stt_and_vad: bool = True,
     ) -> dict[str, Any]:
         """Cancel active tasks, bump generation fence, purge stale audio, and notify client."""
         started = time.perf_counter()
@@ -303,10 +439,13 @@ class StreamingSession:
             }
 
         cancelled_gen = self.generation_fence.active_generation_id
+        cancelled_turn_id = self.active_turn_id
+        cancelled_response_id = self.active_response_id
         token = self.active_token
-        if self._vad_pipeline is not None:
-            self._vad_pipeline.reset(reason)
-        self._cancel_inflight_stt_tokens(reason)
+        if cancel_stt_and_vad:
+            if self._vad_pipeline is not None:
+                self._vad_pipeline.reset(reason)
+            self._cancel_inflight_stt_tokens(reason)
 
         if token is not None:
             token.cancel(reason=reason)
@@ -348,8 +487,8 @@ class StreamingSession:
             self.send_control_event(
                 "response.interrupted",
                 payload,
-                turn_id=self.active_turn_id,
-                response_id=self.active_response_id,
+                turn_id=cancelled_turn_id,
+                response_id=cancelled_response_id,
                 generation_id=new_gen,
                 fenced=False,
             )
@@ -586,7 +725,11 @@ class StreamingSession:
         if event_type == "session.config":
             return await self._handle_session_config(payload)
         if event_type == "audio.input.end":
-            self.turns_seen += 1
+            active_tid = self._active_stt_turn_id or self._active_vad_turn_id
+            if active_tid is not None:
+                self.mark_turn_counted(active_tid)
+            elif self._response_coordinator is None:
+                self.turns_seen += 1
             if self._stt_route is not None or self._vad_pipeline is not None:
                 self.uplink_queue.push_uplink(
                     BinaryAudioFrame(
@@ -698,6 +841,14 @@ class StreamingSession:
             if self._vad_pipeline is not None:
                 self._vad_pipeline.reset(end_reason)
             self._cancel_inflight_stt_tokens(end_reason)
+            token = self.active_token
+            if token is not None:
+                token.cancel(reason=end_reason)
+                self.active_token = None
+            self.generation_fence.advance()
+            self.downlink_queue.purge_stale(self.generation_fence)
+            if self.downlink_queue.size == 0 and not self._downlink_sending:
+                self._downlink_idle.set()
             self.send_control_event(
                 "session.ended",
                 {
@@ -853,8 +1004,18 @@ class StreamingSession:
         )
         stt_fallback_used = route.fallback_used if route is not None else False
 
+        llm_streaming = bool(
+            self._response_coordinator is not None
+            and self._response_coordinator.is_llm_streaming_ready
+        )
+        llm_model = (
+            self._response_coordinator.model_name
+            if self._response_coordinator is not None and llm_streaming
+            else None
+        )
+
         self.state = StreamLifecycleState.READY
-        # Honest capabilities: streaming=true only when a real streaming STT provider is active.
+        # Honest capabilities: streaming=true only when a real streaming provider is active.
         self.send_control_event(
             "session.ready",
             {
@@ -864,6 +1025,8 @@ class StreamingSession:
                 "stt_streaming": stt_streaming,
                 "stt_mode": stt_mode,
                 "stt_fallback_used": stt_fallback_used,
+                "llm_streaming": llm_streaming,
+                "llm_model": llm_model,
                 "tts_provider": "none",
                 "tts_streaming": False,
                 "response_mode": self.response_mode,
@@ -884,6 +1047,7 @@ class StreamingSession:
                     "stt_provider": stt_provider,
                     "stt_mode": stt_mode,
                     "stt_streaming": stt_streaming,
+                    "llm_streaming": llm_streaming,
                     "vad_enabled": self._vad_pipeline is not None,
                 },
             },
@@ -1237,6 +1401,7 @@ class StreamingSession:
                     self._cancel_active_stt_turn("vad_short_utterance")
                     await self._run_pending_stt_cleanups()
                     continue
+                self.mark_turn_counted(end_turn_id)
                 self.send_control_event(
                     "vad.speech_end",
                     {
@@ -1333,7 +1498,6 @@ class StreamingSession:
                 if (
                     stt_token.is_cancelled
                     or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
-                    or stt_gen != self.generation_fence.active_generation_id
                 ):
                     logger.info(
                         "Suppressed stale STT event",
@@ -1349,7 +1513,7 @@ class StreamingSession:
                     )
                     break
 
-                fenced = stt_gen >= 1
+                # Decouple STT cancellation (stt_token) from response generation advances (C-1).
                 if isinstance(event, STTPartialTranscriptEvent):
                     self.send_control_event(
                         "transcript.partial",
@@ -1361,7 +1525,7 @@ class StreamingSession:
                         },
                         turn_id=turn_id,
                         generation_id=stt_gen,
-                        fenced=fenced,
+                        fenced=False,
                         cancel_token=stt_token,
                     )
                 elif isinstance(event, STTFinalTranscriptEvent):
@@ -1390,7 +1554,7 @@ class StreamingSession:
                         final_payload,
                         turn_id=turn_id,
                         generation_id=stt_gen,
-                        fenced=fenced,
+                        fenced=False,
                         cancel_token=stt_token,
                     )
                     handoff = STTTranscriptHandoff(
@@ -1405,6 +1569,7 @@ class StreamingSession:
                         duration_seconds=event.duration_seconds,
                         stt_ms=event.stt_ms,
                         failure_reason=event.failure_reason,
+                        raw_text=event.raw_text or event.text,
                     )
                     self.last_transcript_handoff = handoff
                     logger.info(
@@ -1421,12 +1586,17 @@ class StreamingSession:
                         },
                     )
                     if (
-                        self._on_final_transcript is not None
-                        and not stt_token.is_cancelled
-                        and stt_gen == self.generation_fence.active_generation_id
+                        not stt_token.is_cancelled
                         and self.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
                     ):
-                        await self._on_final_transcript(handoff)
+                        if self._on_final_transcript is not None:
+                            await self._on_final_transcript(handoff)
+                        if (
+                            self._response_coordinator is not None
+                            and not stt_token.is_cancelled
+                            and self.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+                        ):
+                            self._dispatch_response_handoff(handoff)
                 elif isinstance(event, STTErrorEvent):
                     self._emit_error(
                         event.code,
@@ -1515,6 +1685,8 @@ class StreamingSession:
 
         self.uplink_queue.clear()
         self.downlink_queue.clear()
+        self._counted_turn_ids.clear()
+        self.last_transcript_handoff = None
         self._downlink_idle.set()
         self.registry.unregister_nowait(self.session_id, self)
 
@@ -1569,6 +1741,7 @@ class StreamingSessionManager:
         registry: ActiveStreamRegistry,
         stt_router: Optional[STTProviderRouter] = None,
         on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
+        response_coordinator: Optional[Any] = None,
         vad_engine: Optional[VADEngine] = None,
         vad_config: Optional[EndpointingConfig] = None,
         max_binary_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
@@ -1585,6 +1758,7 @@ class StreamingSessionManager:
         self._registry = registry
         self._stt_router = stt_router
         self._on_final_transcript = on_final_transcript
+        self._response_coordinator = response_coordinator
         self._vad_engine = vad_engine
         self._vad_config = vad_config
         self._max_binary_payload_bytes = max_binary_payload_bytes
@@ -1614,6 +1788,7 @@ class StreamingSessionManager:
             on_final_transcript=(
                 self._on_final_transcript if on_final_transcript is None else on_final_transcript
             ),
+            response_coordinator=self._response_coordinator,
             vad_engine=self._vad_engine,
             vad_config=self._vad_config,
             max_binary_payload_bytes=self._max_binary_payload_bytes,

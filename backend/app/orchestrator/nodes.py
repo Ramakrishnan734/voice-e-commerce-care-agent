@@ -185,6 +185,21 @@ class UnimplementedSubAgent(BaseSubAgent):
         )
 
 
+def downgrade_expired_auth(session_state: SessionState) -> bool:
+    """Downgrade an expired OTP auth window deterministically before routing."""
+    if (
+        session_state.auth.is_authenticated
+        and not session_state.auth.is_valid_otp_session()
+    ):
+        session_state.auth.is_authenticated = False
+        session_state.auth.auth_stage = "unauthenticated"
+        session_state.auth.auth_method = "none"
+        session_state.auth.authenticated_at = None
+        session_state.auth.auth_expires_at = None
+        return True
+    return False
+
+
 class OrchestratorNodes:
     """Encapsulates all LangGraph node handlers and single-writer Redis persistence."""
 
@@ -211,16 +226,7 @@ class OrchestratorNodes:
         if session_state is None:
             raise SessionNotFoundError(session_id)
 
-        # Downgrade expired auth window deterministically before routing.
-        if (
-            session_state.auth.is_authenticated
-            and not session_state.auth.is_valid_otp_session()
-        ):
-            session_state.auth.is_authenticated = False
-            session_state.auth.auth_stage = "unauthenticated"
-            session_state.auth.auth_method = "none"
-            session_state.auth.authenticated_at = None
-            session_state.auth.auth_expires_at = None
+        downgrade_expired_auth(session_state)
 
         latencies = dict(state.get("stage_latencies") or {})
         latencies["redis_read_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
@@ -489,6 +495,7 @@ class OrchestratorNodes:
             "response_text": output.customer_response,
             "intent": "auth",
             "sub_action": sub_action,
+            "action_performed": output.action_performed,
             "agent_name": output.agent_name,
             "status": output.status,
             "session_ended": False,
@@ -587,6 +594,7 @@ class OrchestratorNodes:
             "response_text": response_text,
             "intent": domain,
             "sub_action": sub_action,
+            "action_performed": output.action_performed,
             "agent_name": output.agent_name,
             "status": output.status,
             "session_ended": False,
@@ -694,8 +702,13 @@ class OrchestratorNodes:
             "error": None,
         }
 
-    async def persist_session_node(self, state: OrchestratorGraphState) -> dict:
-        """Single writer to Redis: scrubs PII from history and saves or deletes session."""
+    async def persist_session_state(
+        self,
+        state: OrchestratorGraphState,
+        *,
+        expected_cas_version: Optional[int] = None,
+    ) -> dict:
+        """Single writer to Redis: scrubs PII, clears dev OTP on end, and saves or CAS-commits."""
         session_id = state["session_id"]
         session_state = state["session_state"]
         started = time.perf_counter()
@@ -723,8 +736,18 @@ class OrchestratorNodes:
                 state["response_text"],
                 max_messages=self._settings.max_history_messages,
             )
-            await self._session_store.save_session(session_state)
+            if expected_cas_version is not None:
+                await self._session_store.save_session_cas(
+                    session_state,
+                    expected_version=expected_cas_version,
+                )
+            else:
+                await self._session_store.save_session(session_state)
 
         latencies = dict(state.get("stage_latencies") or {})
         latencies["redis_write_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
         return {"stage_latencies": latencies}
+
+    async def persist_session_node(self, state: OrchestratorGraphState) -> dict:
+        """LangGraph persistence node delegating to shared `persist_session_state`."""
+        return await self.persist_session_state(state, expected_cas_version=None)

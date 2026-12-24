@@ -1,10 +1,12 @@
 """Compiled LangGraph state machine for the Voice E-commerce Orchestrator."""
 
+import asyncio
 from datetime import datetime, timezone
 import logging
 import time
 from typing import Optional
 
+import anyio
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.auth_agent import AuthAgent
@@ -17,10 +19,18 @@ from app.orchestrator.nodes import (
     UnimplementedSubAgent,
     _default_sub_action,
     apply_auth_update,
+    determine_route,
+    downgrade_expired_auth,
 )
-from app.orchestrator.state import OrchestratorGraphState, OrchestratorResult
+from app.orchestrator.state import OrchestratorGraphState, OrchestratorResult, StreamingTurnOutcome
 from app.services.otp import OTPDeliveryService
-from app.services.session_store import RedisSessionStore, SessionNotFoundError
+from app.services.session_store import (
+    RedisSessionStore,
+    SessionNotFoundError,
+    SessionVersionConflictError,
+)
+from app.services.streaming.lifecycle import TurnCancellationToken
+from app.services.streaming.protocol import validate_optimistic_commit
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +50,7 @@ class OrchestratorGraph:
         otp_delivery: Optional[OTPDeliveryService] = None,
     ) -> None:
         self._session_store = session_store
+        self._classifier = classifier
         self._settings = settings
         self._otp_delivery = otp_delivery
         self._agents: dict[str, BaseSubAgent] = {
@@ -58,7 +69,21 @@ class OrchestratorGraph:
             agents=self._agents,
             otp_delivery=otp_delivery,
         )
+        self._inflight_commits: set[asyncio.Task[StreamingTurnOutcome]] = set()
         self._graph = self._compile_graph()
+
+    async def wait_for_inflight_commits(self, timeout: float = 5.0) -> None:
+        """Wait briefly for any shielded Phase 2 commit tasks before Redis/DB teardown."""
+        pending = [t for t in list(self._inflight_commits) if not t.done()]
+        if not pending:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            pass
 
     def register_agent(self, intent: str, agent: BaseSubAgent) -> None:
         """Register or replace a stateless sub-agent implementation at startup."""
@@ -144,6 +169,214 @@ class OrchestratorGraph:
             latency_ms=latencies,
             error=final_state.get("error"),
         )
+
+    async def run_streaming_turn_commit(
+        self,
+        session_id: str,
+        transcript: str,
+        *,
+        cancel_token: TurnCancellationToken,
+    ) -> StreamingTurnOutcome:
+        """Execute Phase 1 (unlocked classify) and Phase 2 (short shielded CAS commit)."""
+        set_session_id(session_id)
+        started = time.perf_counter()
+        latencies: dict[str, float] = {}
+
+        if cancel_token.is_cancelled:
+            return StreamingTurnOutcome(committed=False, superseded_reason="cancelled", latency_ms=latencies)
+
+        # Phase 1 — UNLOCKED snapshot read + pure-LLM intent classification
+        t_read = time.perf_counter()
+        snapshot = await self._session_store.get_session(session_id)
+        latencies["redis_read_ms"] = round((time.perf_counter() - t_read) * 1000.0, 2)
+        if snapshot is None or snapshot.status == "ended":
+            return StreamingTurnOutcome(committed=False, superseded_reason="session_ended", latency_ms=latencies)
+
+        # Capture base_meta BEFORE downgrading expired auth on local classifier copy (H-3).
+        base_meta = snapshot.to_snapshot_meta()
+        classifier_snapshot = snapshot.model_copy(deep=True)
+        downgrade_expired_auth(classifier_snapshot)
+
+        t_classify = time.perf_counter()
+        classify_task = asyncio.create_task(self._classifier.classify(transcript, classifier_snapshot))
+        cancel_wait_task = asyncio.create_task(cancel_token.cancel_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {classify_task, cancel_wait_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+            if cancel_wait_task in done and cancel_token.is_cancelled:
+                return StreamingTurnOutcome(
+                    committed=False,
+                    superseded_reason="cancelled",
+                    latency_ms=latencies,
+                )
+            classification = classify_task.result()
+        except asyncio.CancelledError:
+            for task in (classify_task, cancel_wait_task):
+                if not task.done():
+                    task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(classify_task, cancel_wait_task, return_exceptions=True)
+            if cancel_token.is_cancelled:
+                return StreamingTurnOutcome(
+                    committed=False,
+                    superseded_reason="cancelled",
+                    latency_ms=latencies,
+                )
+            raise
+        latencies["llm_routing_ms"] = round((time.perf_counter() - t_classify) * 1000.0, 2)
+
+        if cancel_token.is_cancelled:
+            return StreamingTurnOutcome(committed=False, superseded_reason="cancelled", latency_ms=latencies)
+
+        # Phase 2 — SHORT LOCKED optimistic validation + shielded commit
+        async def _execute_phase2_commit() -> StreamingTurnOutcome:
+            async with self._session_store.session_lock(
+                session_id,
+                ttl_seconds=self._settings.streaming_session_lock_ttl_seconds,
+                wait_timeout=self._settings.streaming_session_lock_wait_seconds,
+            ):
+                latest = await self._session_store.get_session(session_id)
+                can_commit, reason, expected_cas_version = validate_optimistic_commit(
+                    base=base_meta,
+                    latest=latest.to_snapshot_meta() if latest is not None else None,
+                )
+                if not can_commit or latest is None or expected_cas_version is None:
+                    return StreamingTurnOutcome(
+                        committed=False,
+                        superseded_reason=reason,
+                        latency_ms=latencies,
+                    )
+
+                if cancel_token.is_cancelled:
+                    return StreamingTurnOutcome(
+                        committed=False,
+                        superseded_reason="cancelled",
+                        latency_ms=latencies,
+                    )
+
+                downgrade_expired_auth(latest)
+                route = determine_route(classification, latest, self._settings, transcript)
+                logger.info(
+                    "Orchestrator routed streaming utterance",
+                    extra={
+                        "event": "orchestrator.routed",
+                        "data": {
+                            "intent": classification.intent,
+                            "sub_action": classification.sub_action,
+                            "confidence": classification.confidence,
+                            "route": route,
+                            "is_ambiguous": classification.is_ambiguous,
+                        },
+                    },
+                )
+                state: OrchestratorGraphState = {
+                    "session_id": session_id,
+                    "user_transcript": transcript,
+                    "session_state": latest,
+                    "classification": classification,
+                    "route": route,
+                    "resumed_from_auth": False,
+                    "auth_prefix": "",
+                    "session_ended": False,
+                    "stage_latencies": latencies,
+                }
+                if route == "otp_pending_guard":
+                    state.update(await self._nodes.otp_pending_guard_node(state))
+                elif route == "auth_required":
+                    state.update(await self._nodes.auth_required_node(state))
+                elif route == "auth":
+                    state.update(await self._nodes.auth_agent_node(state))
+                    next_route = self._nodes.route_after_auth(state)
+                    if next_route == "order":
+                        state.update(await self._nodes.order_agent_node(state))
+                    elif next_route == "complaint":
+                        state.update(await self._nodes.complaint_agent_node(state))
+                    elif next_route == "refund":
+                        state.update(await self._nodes.refund_agent_node(state))
+                elif route == "order":
+                    state.update(await self._nodes.order_agent_node(state))
+                elif route == "complaint":
+                    state.update(await self._nodes.complaint_agent_node(state))
+                elif route == "refund":
+                    state.update(await self._nodes.refund_agent_node(state))
+                elif route == "goodbye":
+                    state.update(await self._nodes.goodbye_node(state))
+                else:
+                    state.update(await self._nodes.fallback_node(state))
+
+                try:
+                    persist_patch = await self._nodes.persist_session_state(
+                        state,
+                        expected_cas_version=expected_cas_version,
+                    )
+                    state.update(persist_patch)
+                except SessionVersionConflictError as exc:
+                    return StreamingTurnOutcome(
+                        committed=False,
+                        superseded_reason=exc.reason,
+                        latency_ms=dict(state.get("stage_latencies") or latencies),
+                    )
+                except SessionNotFoundError:
+                    if route == "auth" and self._otp_delivery is not None:
+                        self._otp_delivery.clear_dev_otp(session_id)
+                    return StreamingTurnOutcome(
+                        committed=False,
+                        superseded_reason="session_ended",
+                        latency_ms=dict(state.get("stage_latencies") or latencies),
+                    )
+
+                final_latencies = dict(state.get("stage_latencies") or latencies)
+                final_latencies["orchestrator_total_ms"] = round(
+                    (time.perf_counter() - started) * 1000.0, 2
+                )
+                session_ended = bool(state.get("session_ended", False))
+                committed_session = state["session_state"]
+                result = OrchestratorResult(
+                    session_id=session_id,
+                    response_text=state["response_text"],
+                    intent=state["intent"],
+                    sub_action=state.get("sub_action"),
+                    agent_name=state["agent_name"],
+                    status=state["status"],
+                    session_ended=session_ended,
+                    structured_data=dict(state.get("structured_data") or {}),
+                    latency_ms=final_latencies,
+                    error=state.get("error"),
+                )
+                return StreamingTurnOutcome(
+                    committed=True,
+                    result=result,
+                    route=route,
+                    action_performed=state.get("action_performed"),
+                    resumed_from_auth=bool(state.get("resumed_from_auth", False)),
+                    state_version=None if session_ended else committed_session.state_version,
+                    is_authenticated=committed_session.auth.is_valid_otp_session(),
+                    latency_ms=final_latencies,
+                )
+
+        # True asyncio shielding: sub-agent side effects + Redis CAS commit cannot be aborted
+        # mid-flight by either token cancellation or raw asyncio.Task.cancel() (C-4).
+        commit_task = asyncio.create_task(_execute_phase2_commit())
+        self._inflight_commits.add(commit_task)
+        commit_task.add_done_callback(self._inflight_commits.discard)
+        cancelled_externally = False
+        while not commit_task.done():
+            try:
+                await asyncio.shield(commit_task)
+            except asyncio.CancelledError:
+                cancelled_externally = True
+        outcome = commit_task.result()
+        if cancelled_externally and not cancel_token.is_cancelled:
+            raise asyncio.CancelledError
+        return outcome
 
     async def verify_otp_for_session(
         self,
