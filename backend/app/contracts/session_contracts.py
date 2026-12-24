@@ -88,6 +88,7 @@ class SessionState(BaseModel):
 
     session_id: str
     status: Literal["active", "ended"] = "active"
+    state_version: int = Field(default=0, ge=0)
     created_at: datetime = Field(default_factory=_utc_now)
     updated_at: datetime = Field(default_factory=_utc_now)
     turn_count: int = 0
@@ -110,6 +111,18 @@ class SessionState(BaseModel):
             self.conversation_history = self.conversation_history[-max_messages:]
         self.turn_count += 1
         self.updated_at = _utc_now()
+
+    def to_snapshot_meta(self) -> Any:
+        """Project lightweight immutable metadata for optimistic CAS validation."""
+        from app.services.streaming.protocol import SessionSnapshotMeta
+
+        return SessionSnapshotMeta(
+            status=self.status,
+            state_version=self.state_version,
+            auth_stage=self.auth.auth_stage,
+            is_authenticated=self.auth.is_authenticated,
+            turn_count=self.turn_count,
+        )
 
     def to_auth_context(self) -> AuthContext:
         """Project a read-only AuthContext snapshot for sub-agent execution."""

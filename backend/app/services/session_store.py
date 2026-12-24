@@ -1,7 +1,7 @@
 """Single-writer Redis session store owned by the LangGraph orchestrator."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
@@ -9,9 +9,11 @@ import time
 from typing import Optional
 from uuid import uuid4
 
+import anyio
 from redis.asyncio import Redis
 
 from app.contracts.session_contracts import SessionState
+from app.services.streaming.protocol import SessionSnapshotMeta, validate_optimistic_commit
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,26 @@ if redis.call("get", KEYS[1]) == ARGV[1] then
 else
     return 0
 end
+"""
+
+_SAVE_SESSION_CAS_LUA = """
+local cur = redis.call("GET", KEYS[1])
+if not cur then
+    return -1
+end
+local ok, decoded = pcall(cjson.decode, cur)
+if not ok or type(decoded) ~= "table" then
+    return -2
+end
+if decoded["status"] == "ended" then
+    return -3
+end
+local cur_ver = tonumber(decoded["state_version"] or 0)
+if cur_ver ~= tonumber(ARGV[1]) then
+    return 0
+end
+redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
+return 1
 """
 
 
@@ -34,6 +56,18 @@ class SessionNotFoundError(Exception):
 
 class SessionStoreError(Exception):
     """Raised when Redis session persistence fails."""
+
+
+class SessionVersionConflictError(SessionStoreError):
+    """Raised when an atomic CAS or optimistic session commit fails validation."""
+
+    def __init__(self, session_id: str, expected_version: int, reason: str) -> None:
+        super().__init__(
+            f"Session version conflict for {session_id} (expected={expected_version}, reason={reason})"
+        )
+        self.session_id = session_id
+        self.expected_version = expected_version
+        self.reason = reason
 
 
 class SessionLockTimeoutError(Exception):
@@ -95,19 +129,103 @@ class RedisSessionStore:
         return SessionState.model_validate_json(raw)
 
     async def save_session(self, state: SessionState) -> SessionState:
-        """Persist updated `SessionState` and refresh its sliding TTL."""
-        state.updated_at = datetime.now(timezone.utc)
+        """Persist updated `SessionState`, bump `state_version`, and refresh sliding TTL."""
+        now = datetime.now(timezone.utc)
+        next_version = state.state_version + 1
+        candidate = state.model_copy(update={"updated_at": now, "state_version": next_version})
         try:
             await self._redis.set(
                 self.key_for(state.session_id),
-                state.model_dump_json(),
+                candidate.model_dump_json(),
                 ex=self._ttl_seconds,
             )
         except Exception as exc:
             raise SessionStoreError(
                 f"Failed to save session {state.session_id}: {exc}"
             ) from exc
+        state.updated_at = now
+        state.state_version = next_version
         return state
+
+    async def save_session_cas(
+        self,
+        state: SessionState,
+        *,
+        expected_version: int,
+    ) -> SessionState:
+        """Atomically persist `state` only if Redis holds `state_version == expected_version`."""
+        if expected_version < 0:
+            raise ValueError("expected_version must be >= 0")
+
+        now = datetime.now(timezone.utc)
+        next_version = expected_version + 1
+        candidate = state.model_copy(update={"updated_at": now, "state_version": next_version})
+        key = self.key_for(state.session_id)
+        try:
+            result = int(
+                await self._redis.eval(
+                    _SAVE_SESSION_CAS_LUA,
+                    1,
+                    key,
+                    str(expected_version),
+                    candidate.model_dump_json(),
+                    str(self._ttl_seconds),
+                )
+            )
+        except Exception as exc:
+            raise SessionStoreError(
+                f"Failed CAS save for session {state.session_id}: {exc}"
+            ) from exc
+
+        if result == 1:
+            state.updated_at = now
+            state.state_version = next_version
+            return state
+        if result == -1:
+            raise SessionNotFoundError(state.session_id)
+        if result == -3:
+            raise SessionVersionConflictError(
+                state.session_id, expected_version, reason="session_ended"
+            )
+        if result == 0:
+            raise SessionVersionConflictError(
+                state.session_id, expected_version, reason="version_mismatch"
+            )
+        raise SessionStoreError(f"Corrupted session JSON in Redis for {state.session_id}")
+
+    async def commit_session_optimistic(
+        self,
+        session_id: str,
+        *,
+        base_snapshot: SessionSnapshotMeta,
+        mutator: Callable[[SessionState], SessionState],
+        lock_ttl_seconds: int = 10,
+        lock_wait_timeout: float = 2.0,
+    ) -> tuple[SessionState, str]:
+        """Short-locked Phase 2 commit using optimistic validation and atomic Lua CAS."""
+        async with self.session_lock(
+            session_id,
+            ttl_seconds=lock_ttl_seconds,
+            wait_timeout=lock_wait_timeout,
+        ):
+            latest = await self.get_session(session_id)
+            if latest is None:
+                raise SessionNotFoundError(session_id)
+
+            can_commit, reason, expected_cas_version = validate_optimistic_commit(
+                base=base_snapshot,
+                latest=latest.to_snapshot_meta(),
+            )
+            if not can_commit or expected_cas_version is None:
+                raise SessionVersionConflictError(
+                    session_id, base_snapshot.state_version, reason=reason
+                )
+
+            updated = mutator(latest)
+            committed = await self.save_session_cas(
+                updated, expected_version=expected_cas_version
+            )
+            return committed, reason
 
     async def delete_session(self, session_id: str) -> bool:
         """Immediately delete a session from Redis when a call ends."""
@@ -189,7 +307,8 @@ class RedisSessionStore:
         try:
             yield
         finally:
-            await self.release_session_lock(session_id, token)
+            with anyio.CancelScope(shield=True):
+                await self.release_session_lock(session_id, token)
 
     @staticmethod
     def _otp_send_rl_key(mobile_hmac: str) -> str:

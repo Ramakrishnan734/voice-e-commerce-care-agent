@@ -1,0 +1,412 @@
+"""Cancellation, bounded backpressure queues, heartbeat, and stream registry primitives."""
+
+import asyncio
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import Enum
+import logging
+import time
+from typing import Any, Optional
+
+from app.services.streaming.protocol import FLAG_EOS, BinaryAudioFrame, GenerationFence
+
+logger = logging.getLogger(__name__)
+
+
+class StreamLifecycleState(str, Enum):
+    """Canonical session/stream lifecycle states (docs/STREAMING_PROTOCOL.md Section 4.2)."""
+
+    CONNECTING = "CONNECTING"
+    READY = "READY"
+    LISTENING = "LISTENING"
+    PROCESSING = "PROCESSING"
+    SPEAKING = "SPEAKING"
+    INTERRUPTING = "INTERRUPTING"
+    ENDED = "ENDED"
+    CLOSED = "CLOSED"
+
+
+class TurnCancellationToken:
+    """Per-generation cancellation coordinator tracking tasks and async cleanup hooks."""
+
+    def __init__(self, generation_id: int) -> None:
+        self.generation_id = generation_id
+        self.cancel_event = asyncio.Event()
+        self.reason: Optional[str] = None
+        self.cancelled_at: Optional[float] = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._cleanups: list[Callable[[], Awaitable[None]]] = []
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    @property
+    def tracked_task_count(self) -> int:
+        return len(self._tasks)
+
+    def register_cleanup(self, callback: Callable[[], Awaitable[None]]) -> None:
+        """Register an async cleanup coroutine executed when the token completes/cancels."""
+        self._cleanups.append(callback)
+
+    def attach_task(self, task: asyncio.Task[Any]) -> None:
+        """Track an asyncio.Task so cancellation propagates; auto-removes on completion."""
+        if task.done():
+            return
+        if self.is_cancelled:
+            task.cancel()
+            return
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def cancel(self, reason: str = "cancelled") -> bool:
+        """Idempotently mark cancelled and cancel all live attached tasks.
+
+        Returns True only on the first cancellation call.
+        """
+        if self.cancel_event.is_set():
+            return False
+        self.reason = reason
+        self.cancelled_at = time.perf_counter()
+        self.cancel_event.set()
+        for task in list(self._tasks):
+            if not task.done():
+                task.cancel()
+        return True
+
+    async def run_cleanups(self) -> None:
+        """Await all registered cleanup hooks safely without masking exceptions."""
+        cleanups = list(self._cleanups)
+        self._cleanups.clear()
+        for cb in cleanups:
+            try:
+                await cb()
+            except Exception as exc:
+                logger.warning(
+                    "Turn cleanup callback failed",
+                    extra={
+                        "event": "stream.cleanup_error",
+                        "data": {"generation_id": self.generation_id, "error": str(exc)},
+                    },
+                )
+
+
+@dataclass(frozen=True)
+class DownlinkItem:
+    """Single queued outbound WebSocket item (fenced audio or critical control JSON)."""
+
+    generation_id: Optional[int]  # None means unfenced critical control frame
+    is_binary: bool
+    data: bytes | str
+    cancel_token: Optional[TurnCancellationToken] = None
+
+
+class BoundedAudioQueue:
+    """Bounded uplink PCM16 queue applying drop-oldest backpressure while preserving EOS."""
+
+    def __init__(self, maxsize: int = 64) -> None:
+        if maxsize < 1:
+            raise ValueError("maxsize must be >= 1")
+        self._maxsize = maxsize
+        self._deque: deque[BinaryAudioFrame] = deque()
+        self._not_empty = asyncio.Event()
+        self.dropped_backpressure_count: int = 0
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    @property
+    def size(self) -> int:
+        return len(self._deque)
+
+    def push_uplink(self, frame: BinaryAudioFrame) -> tuple[bool, bool]:
+        """Enqueue an uplink frame. Returns `(accepted, dropped_oldest)`."""
+        dropped_oldest = False
+        if len(self._deque) >= self._maxsize:
+            self.dropped_backpressure_count += 1
+            evict_idx: Optional[int] = None
+            for idx, existing in enumerate(self._deque):
+                if not (existing.flags & FLAG_EOS):
+                    evict_idx = idx
+                    break
+            if evict_idx is not None:
+                del self._deque[evict_idx]
+                dropped_oldest = True
+            elif frame.flags & FLAG_EOS:
+                # Queue contains only EOS frames; keep incoming EOS by evicting oldest EOS.
+                self._deque.popleft()
+                dropped_oldest = True
+            else:
+                # Preserve existing EOS frames over new non-EOS frame.
+                return False, False
+
+        self._deque.append(frame)
+        self._not_empty.set()
+        return True, dropped_oldest
+
+    async def pop_uplink(self) -> BinaryAudioFrame:
+        """Wait for and return the oldest queued uplink frame."""
+        while not self._deque:
+            self._not_empty.clear()
+            await self._not_empty.wait()
+        item = self._deque.popleft()
+        if not self._deque:
+            self._not_empty.clear()
+        return item
+
+    def clear(self) -> int:
+        """Discard all queued uplink frames and return how many were removed."""
+        count = len(self._deque)
+        self._deque.clear()
+        self._not_empty.clear()
+        return count
+
+
+class BoundedDownlinkQueue:
+    """Bounded outbound WS queue enforcing generation fencing and control priority."""
+
+    def __init__(self, maxsize: int = 128) -> None:
+        if maxsize < 1:
+            raise ValueError("maxsize must be >= 1")
+        self._maxsize = maxsize
+        self._deque: deque[DownlinkItem] = deque()
+        self._not_empty = asyncio.Event()
+        self.stale_dropped_count: int = 0
+        self.overflow_dropped_count: int = 0
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    @property
+    def size(self) -> int:
+        return len(self._deque)
+
+    def enqueue(self, item: DownlinkItem, fence: GenerationFence) -> bool:
+        """Enqueue outbound item if allowed by `fence` and active cancel token."""
+        if item.cancel_token is not None and item.cancel_token.is_cancelled:
+            self.stale_dropped_count += 1
+            return False
+        if item.generation_id is not None and not fence.allows(item.generation_id):
+            self.stale_dropped_count += 1
+            return False
+
+        if len(self._deque) >= self._maxsize:
+            if item.generation_id is None:
+                # Critical control frame: evict one stale item first, else oldest fenced item.
+                evict_idx: Optional[int] = None
+                for idx, existing in enumerate(self._deque):
+                    if (
+                        existing.cancel_token is not None and existing.cancel_token.is_cancelled
+                    ) or (
+                        existing.generation_id is not None and not fence.allows(existing.generation_id)
+                    ):
+                        evict_idx = idx
+                        break
+                if evict_idx is None:
+                    for idx, existing in enumerate(self._deque):
+                        if existing.generation_id is not None:
+                            evict_idx = idx
+                            break
+                if evict_idx is not None:
+                    del self._deque[evict_idx]
+                    self.overflow_dropped_count += 1
+                else:
+                    # Queue is 100% critical control frames; evict oldest control frame.
+                    self._deque.popleft()
+                    self.overflow_dropped_count += 1
+            else:
+                self.overflow_dropped_count += 1
+                return False
+
+        self._deque.append(item)
+        self._not_empty.set()
+        return True
+
+    async def pop(self) -> DownlinkItem:
+        """Wait for and return the next outbound item."""
+        while not self._deque:
+            self._not_empty.clear()
+            await self._not_empty.wait()
+        item = self._deque.popleft()
+        if not self._deque:
+            self._not_empty.clear()
+        return item
+
+    def purge_stale(self, fence: GenerationFence) -> int:
+        """Immediately remove all queued items disallowed by `fence` or cancelled token."""
+        kept: deque[DownlinkItem] = deque()
+        removed = 0
+        for item in self._deque:
+            token_cancelled = item.cancel_token is not None and item.cancel_token.is_cancelled
+            fence_blocked = item.generation_id is not None and not fence.allows(item.generation_id)
+            if token_cancelled or fence_blocked:
+                removed += 1
+                self.stale_dropped_count += 1
+            else:
+                kept.append(item)
+        self._deque = kept
+        if not self._deque:
+            self._not_empty.clear()
+        return removed
+
+    def clear(self) -> int:
+        """Clear all queued items and return count removed."""
+        count = len(self._deque)
+        self._deque.clear()
+        self._not_empty.clear()
+        return count
+
+
+class CancelRateLimiter:
+    """Sliding-window rate limiter guarding against `response.cancel` spam."""
+
+    def __init__(self, max_cancels: int = 10, window_seconds: float = 5.0) -> None:
+        self._max_cancels = max_cancels
+        self._window_seconds = window_seconds
+        self._timestamps: deque[float] = deque()
+
+    def allow(self, now: Optional[float] = None) -> bool:
+        """Record a cancel request and return True if within the sliding-window budget."""
+        current = time.monotonic() if now is None else now
+        cutoff = current - self._window_seconds
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+        if len(self._timestamps) >= self._max_cancels:
+            return False
+        self._timestamps.append(current)
+        return True
+
+
+class HeartbeatTracker:
+    """Tracks WebSocket activity, keepalive ping intervals, and RTT measurements."""
+
+    def __init__(
+        self,
+        *,
+        interval_seconds: float = 15.0,
+        idle_timeout_seconds: float = 120.0,
+    ) -> None:
+        self.interval_seconds = interval_seconds
+        self.idle_timeout_seconds = idle_timeout_seconds
+        self.last_activity_monotonic: float = time.monotonic()
+        self.last_ping_sent_monotonic: float = self.last_activity_monotonic
+        self.last_pong_rtt_ms: Optional[float] = None
+
+    def touch(self, now: Optional[float] = None) -> None:
+        self.last_activity_monotonic = time.monotonic() if now is None else now
+
+    def mark_ping_sent(self, now: Optional[float] = None) -> None:
+        self.last_ping_sent_monotonic = time.monotonic() if now is None else now
+
+    def record_pong(self, client_ts_ms: int, now_ms: int) -> None:
+        self.touch()
+        rtt = float(now_ms - client_ts_ms)
+        if rtt >= 0.0:
+            self.last_pong_rtt_ms = round(rtt, 2)
+
+    def should_send_ping(self, now: Optional[float] = None) -> bool:
+        current = time.monotonic() if now is None else now
+        return (current - self.last_ping_sent_monotonic) >= self.interval_seconds
+
+    def is_idle_expired(self, now: Optional[float] = None) -> bool:
+        current = time.monotonic() if now is None else now
+        return (current - self.last_activity_monotonic) >= self.idle_timeout_seconds
+
+
+class ActiveStreamRegistry:
+    """In-process registry enforcing per-session exclusivity and global WS concurrency cap.
+
+    NOTE: Designed as the single-worker cancellation hook called by REST OTP endpoints
+    (`POST /auth/otp/verify` & `/resend`) and `DELETE /sessions/{id}`. Multi-worker
+    deployments extend `cancel_session()` to publish on Redis Pub/Sub `ws:ctrl:{session_id}`.
+    """
+
+    def __init__(self, max_concurrent_sessions: int = 50) -> None:
+        if max_concurrent_sessions < 1:
+            raise ValueError("max_concurrent_sessions must be >= 1")
+        self._max_concurrent_sessions = max_concurrent_sessions
+        self._lock = asyncio.Lock()
+        self._streams: dict[str, Any] = {}
+
+    @property
+    def max_concurrent_sessions(self) -> int:
+        return self._max_concurrent_sessions
+
+    @property
+    def active_count(self) -> int:
+        return len(self._streams)
+
+    def has_session(self, session_id: str) -> bool:
+        return session_id in self._streams
+
+    async def try_register(self, session_id: str, handle: Any) -> tuple[bool, str]:
+        """Atomically register an active stream handle.
+
+        Returns `(True, "ok")` or `(False, "session_already_connected" | "concurrency_limit_exceeded")`.
+        """
+        async with self._lock:
+            if session_id in self._streams:
+                return False, "session_already_connected"
+            if len(self._streams) >= self._max_concurrent_sessions:
+                return False, "concurrency_limit_exceeded"
+            self._streams[session_id] = handle
+            return True, "ok"
+
+    def unregister_nowait(self, session_id: str, handle: Any) -> bool:
+        """Synchronously remove `session_id` if strictly bound to `handle` (cancellation-safe)."""
+        current = self._streams.get(session_id)
+        if current is handle:
+            del self._streams[session_id]
+            return True
+        return False
+
+    async def unregister(self, session_id: str, handle: Any) -> bool:
+        """Remove `session_id` only if the registered object is strictly `handle`."""
+        async with self._lock:
+            return self.unregister_nowait(session_id, handle)
+
+    async def cancel_session(self, session_id: str, *, reason: str) -> bool:
+        """Cancel the active response on `session_id` if connected locally."""
+        async with self._lock:
+            handle = self._streams.get(session_id)
+        if handle is None:
+            return False
+        cancel_fn = getattr(handle, "cancel_active_response", None)
+        if callable(cancel_fn):
+            result = cancel_fn(reason=reason)
+            if asyncio.iscoroutine(result):
+                await result
+            return True
+        return False
+
+    async def close_session(self, session_id: str, *, reason: str) -> bool:
+        """Request graceful close (with session.ended) on `session_id` if connected locally."""
+        async with self._lock:
+            handle = self._streams.get(session_id)
+        if handle is None:
+            return False
+        close_fn = getattr(handle, "request_close", None)
+        if callable(close_fn):
+            result = close_fn(code=1000, reason=reason, emit_ended=True)
+            if asyncio.iscoroutine(result):
+                await result
+            return True
+        return await self.cancel_session(session_id, reason=reason)
+
+    async def close_all(self, reason: str = "server_shutdown") -> int:
+        """Deterministically clean up all active stream handles (used on app shutdown)."""
+        async with self._lock:
+            handles = list(self._streams.values())
+            self._streams.clear()
+        closed = 0
+        for handle in handles:
+            cleanup_fn = getattr(handle, "cleanup", None)
+            if callable(cleanup_fn):
+                result = cleanup_fn(reason=reason)
+                if asyncio.iscoroutine(result):
+                    await result
+                closed += 1
+        return closed
