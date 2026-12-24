@@ -562,7 +562,8 @@ class SarvamSaarasStreamingSession(StreamingSTTSession):
 
             self._cancel_final_timer()
             self._final_emitted = True
-            cleaned = sanitize_log_text(raw_t.strip())
+            raw_stripped = raw_t.strip()
+            cleaned = sanitize_log_text(raw_stripped)
             alnum_count = sum(1 for ch in cleaned if ch.isalnum())
             anchor = self._finished_at if self._finished_at is not None else self._started_at
             stt_ms = round((time.perf_counter() - anchor) * 1000.0, 2)
@@ -590,6 +591,7 @@ class SarvamSaarasStreamingSession(StreamingSTTSession):
                     failure_reason=None if alnum_count >= 2 else "empty_transcript",
                     utterance_idx=u_idx,
                     is_sanitized=True,
+                    raw_text=raw_stripped if alnum_count >= 2 else "",
                 )
             )
             return True

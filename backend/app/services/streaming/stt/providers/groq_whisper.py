@@ -209,7 +209,8 @@ class GroqWhisperBatchSTTSession(StreamingSTTSession):
                 content_type="audio/wav",
             )
             if not self._cancelled:
-                cleaned = sanitize_log_text(result.text.strip()) if result.is_valid else ""
+                raw_stripped = result.text.strip() if result.is_valid else ""
+                cleaned = sanitize_log_text(raw_stripped) if result.is_valid else ""
                 self._enqueue_event(
                     STTFinalTranscriptEvent(
                         text=cleaned,
@@ -220,6 +221,7 @@ class GroqWhisperBatchSTTSession(StreamingSTTSession):
                         duration_seconds=result.duration_seconds,
                         failure_reason=result.failure_reason,
                         is_sanitized=True,
+                        raw_text=raw_stripped,
                     )
                 )
                 self._enqueue_event(STTSessionEndedEvent(provider="groq", reason="completed"))

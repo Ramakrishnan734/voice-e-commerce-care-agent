@@ -35,6 +35,7 @@ from app.services.otp import create_otp_delivery_service
 from app.services.redis_client import close_redis_client, create_redis_client
 from app.services.session_store import RedisSessionStore
 from app.services.streaming.lifecycle import ActiveStreamRegistry
+from app.services.streaming.llm import GroqResponseStreamer, StreamingResponseCoordinator
 from app.services.streaming.session_manager import StreamingSessionManager
 from app.services.streaming.stt.router import create_stt_provider_router
 from app.services.streaming.vad import EndpointingConfig, SileroONNXVADEngine, VADEngine
@@ -116,6 +117,24 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             app_settings,
             groq_stt_service=stt_service if isinstance(stt_service, GroqWhisperSTTService) else None,
         )
+        llm_streamer: Optional[GroqResponseStreamer] = None
+        response_coordinator: Optional[StreamingResponseCoordinator] = None
+        if app_settings.streaming_llm_enabled:
+            llm_streamer = GroqResponseStreamer(
+                api_key=app_settings.groq_api_key,
+                model=app_settings.groq_response_model,
+                base_url=app_settings.groq_api_base_url,
+                connect_timeout_seconds=app_settings.llm_stream_connect_timeout_seconds,
+                first_token_timeout_seconds=app_settings.llm_stream_first_token_timeout_seconds,
+                overall_timeout_seconds=app_settings.llm_stream_timeout_seconds,
+                temperature=app_settings.llm_stream_temperature,
+                max_tokens=app_settings.llm_stream_max_tokens,
+            )
+            response_coordinator = StreamingResponseCoordinator(
+                orchestrator=orchestrator,
+                llm_provider=llm_streamer,
+                settings=app_settings,
+            )
         active_stream_registry = ActiveStreamRegistry(
             max_concurrent_sessions=app_settings.ws_max_concurrent_sessions
         )
@@ -123,6 +142,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             session_store=session_store,
             registry=active_stream_registry,
             stt_router=stt_router,
+            response_coordinator=response_coordinator,
             vad_engine=vad_engine,
             vad_config=vad_config,
             max_binary_payload_bytes=app_settings.ws_max_binary_payload_bytes,
@@ -149,6 +169,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fastapi_app.state.orchestrator = orchestrator
         fastapi_app.state.stt_service = stt_service
         fastapi_app.state.stt_router = stt_router
+        fastapi_app.state.llm_streamer = llm_streamer
+        fastapi_app.state.response_coordinator = response_coordinator
         fastapi_app.state.vad_engine = vad_engine
         fastapi_app.state.tts_service = tts_service
         fastapi_app.state.otp_delivery_service = otp_delivery_service
@@ -166,8 +188,23 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             yield
         finally:
             await active_stream_registry.close_all("server_shutdown")
+            await orchestrator.wait_for_inflight_commits(timeout=5.0)
+            if llm_streamer is not None:
+                try:
+                    await llm_streamer.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Error closing streaming LLM client during shutdown",
+                        extra={"event": "app.shutdown_error", "data": {"error_type": type(exc).__name__}},
+                    )
             if vad_engine is not None:
-                vad_engine.close()
+                try:
+                    vad_engine.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Error closing VAD engine during shutdown",
+                        extra={"event": "app.shutdown_error", "data": {"error_type": type(exc).__name__}},
+                    )
             await close_redis_client(redis_client)
             await engine.dispose()
             logger.info("FastAPI application stopped", extra={"event": "app.shutdown"})

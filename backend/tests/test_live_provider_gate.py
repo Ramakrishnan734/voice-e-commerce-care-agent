@@ -132,6 +132,7 @@ async def test_disabled_live_tests_skip_without_client_instantiation_or_network(
     monkeypatch,
 ) -> None:
     import websockets
+    import tests.test_groq_response_streamer as test_groq_stream_mod
     import tests.test_streaming_stt_providers as test_stream_stt_mod
 
     monkeypatch.setenv("ENABLE_LIVE_PROVIDER_TESTS", "false")
@@ -144,6 +145,7 @@ async def test_disabled_live_tests_skip_without_client_instantiation_or_network(
         "tts_factory": 0,
         "sarvam_provider": 0,
         "groq_service": 0,
+        "groq_streamer": 0,
         "httpx_client": 0,
         "ws_connect": 0,
     }
@@ -164,6 +166,10 @@ async def test_disabled_live_tests_skip_without_client_instantiation_or_network(
         calls["groq_service"] += 1
         raise AssertionError("GroqWhisperSTTService must not be instantiated when kill-switch is false")
 
+    def _fail_groq_streamer(*_args, **_kwargs):
+        calls["groq_streamer"] += 1
+        raise AssertionError("GroqResponseStreamer must not be instantiated when kill-switch is false")
+
     def _fail_httpx(*_args, **_kwargs):
         calls["httpx_client"] += 1
         raise AssertionError("httpx.AsyncClient must not be created when kill-switch is false")
@@ -176,6 +182,7 @@ async def test_disabled_live_tests_skip_without_client_instantiation_or_network(
     monkeypatch.setattr(test_tts_mod, "create_tts_service", _fail_tts)
     monkeypatch.setattr(test_stream_stt_mod, "SarvamSaarasStreamingProvider", _fail_sarvam)
     monkeypatch.setattr(test_stream_stt_mod, "GroqWhisperSTTService", _fail_groq)
+    monkeypatch.setattr(test_groq_stream_mod, "GroqResponseStreamer", _fail_groq_streamer)
     monkeypatch.setattr(httpx, "AsyncClient", _fail_httpx)
     monkeypatch.setattr(websockets, "connect", _fail_ws)
 
@@ -191,11 +198,15 @@ async def test_disabled_live_tests_skip_without_client_instantiation_or_network(
     with pytest.raises(pytest.skip.Exception, match="ENABLE_LIVE_PROVIDER_TESTS"):
         await test_stream_stt_mod.test_groq_batch_streaming_adapter_live_smoke()
 
+    with pytest.raises(pytest.skip.Exception, match="ENABLE_LIVE_PROVIDER_TESTS"):
+        await test_groq_stream_mod.test_groq_response_streamer_live_smoke()
+
     assert calls == {
         "stt_factory": 0,
         "tts_factory": 0,
         "sarvam_provider": 0,
         "groq_service": 0,
+        "groq_streamer": 0,
         "httpx_client": 0,
         "ws_connect": 0,
     }
