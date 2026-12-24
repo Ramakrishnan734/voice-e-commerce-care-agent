@@ -17,7 +17,7 @@
   - **Database:** PostgreSQL
   - **Session Store:** Redis
   - **Containerization & Deployment:** Docker + Docker Compose + AWS EC2
-- **Current Overall Status:** **VoiceCare v1: `17 / 17` + QA Audit Complete (`origin/main` `f3723c9`) | VoiceCare v2: `5 / 18` Milestones Complete (`M18`–`M21` published at `798d5b3`; `M22` Silero VAD ONNX & Endpointing verified locally, uncommitted)**
+- **Current Overall Status:** **VoiceCare v1: `17 / 17` + QA Audit Complete (`origin/main` `f3723c9`) | VoiceCare v2: `6 / 18` Milestones Complete (`M18`–`M22` published at `dadb4cc`; `M23` Grounded LLM Token Streaming verified locally, uncommitted)**
 - **Last Updated:** `2026-12-24`
 
 ---
@@ -57,7 +57,7 @@
 | 16 | Backend OTP Auth Flow, Endpoints & Authz Enforcement | Completed | [16-otp-backend-flow.md](milestones/16-otp-backend-flow.md) | 2-step stateless OTP `AuthAgent`, `otp_pending_guard` spoken-OTP/bypass defense, `POST /auth/otp/verify` & `/resend`, dev-only `GET /dev/otp/{id}`, strict anti-enumeration, unauth `order.track` redaction, 11 security tests (`100 passed, 0 skipped`) |
 | 17 | React 6-Digit OTP Keypad UI & Full E2E Verification | Completed | [17-otp-frontend-and-e2e.md](milestones/17-otp-frontend-and-e2e.md) | `OtpVerificationCard.jsx` 6-box typed OTP keypad, `otpHelpers.js`, `voiceApi.js` OTP helpers, `import.meta.env.DEV`-only mock badge (tree-shaken in prod), `14/14` Vitest, clean `vite build`, `0` prod npm vulns, `100/100` backend pytest, 5 live voice+OTP E2E scenarios, and desktop/mobile browser check passed |
 
-### C.2 VoiceCare v2 Milestone Tracker (`Full-Duplex Streaming & Indic Benchmark`, `5 / 18` = `27.78%`)
+### C.2 VoiceCare v2 Milestone Tracker (`Full-Duplex Streaming & Indic Benchmark`, `6 / 18` = `33.33%`)
 
 | Milestone No. | Milestone | Status | Milestone Documentation | Completion Evidence |
 |---|---|---|---|---|
@@ -66,8 +66,8 @@
 | 20 | WebSocket Audio Ingestion & Session Manager | Completed | [20-websocket-audio-ingestion.md](milestones/20-websocket-audio-ingestion.md) | `protocol.py`, `session_store.py` (`state_version` + `_SAVE_SESSION_CAS_LUA` + shielded lock release), `lifecycle.py` (`TurnCancellationToken`, bounded queues, `ActiveStreamRegistry`), `session_manager.py`, `WS /api/v1/sessions/{id}/stream`, `config.py` + `logging.py` 4-ID `ContextVar`s & redaction; Phase 8 independent review fixes verified (`180 passed, 1 skipped` BE; `24 passed` FE) |
 | 21 | Streaming STT Abstraction & Provider Router | Completed | [21-streaming-stt-abstraction-and-provider-router.md](milestones/21-streaming-stt-abstraction-and-provider-router.md) | `live_provider_gate.py` (`ENABLE_LIVE_PROVIDER_TESTS=false` two-level kill-switch), `stt/{events,base,router}.py`, Tier A `providers/sarvam.py` (`saaras:v4` WSS), Tier B `providers/groq_whisper.py` (batch wrapper), `session_manager.py` STT consumer + `_pending_stt_cleanup_tokens` + `STTTranscriptHandoff`, `main.py` v1 REST coexistence; Phase 7 review fixes verified (`213 passed, 4 skipped` BE; `24 passed` FE; zero live calls) |
 | 22 | Silero VAD (ONNX) & Endpointing | Completed | [22-silero-vad-onnx-endpointing.md](milestones/22-silero-vad-onnx-endpointing.md) | `onnxruntime==1.32.0` + `numpy==2.5.5` (zero PyTorch), offline `download_silero_vad.py` (`snakers4/silero-vad@v6.3`, SHA-256 verified, gitignored), `vad/{events,framing,base,silero_onnx,endpointing}.py`, `VAD_ENABLED=false` default, locked epoch-fenced `SileroVADSessionState`, fail-fast lifespan init, M21 integration + atomic `session.config` + `run_connection()` cancel-race fix; Phase 9b review fixes & `15x` stress test verified (`228 passed, 4 skipped` BE; `24 passed` FE; zero live calls) |
-| 23 | Grounded LLM Token Streaming (`GroqResponseStreamer`) | Pending | — | Ready to start next |
-| 24 | Sentence/Clause Buffer & Streaming TTS | Pending | — | — |
+| 23 | Grounded LLM Token Streaming (`GroqResponseStreamer`) | Completed | [23-grounded-llm-token-streaming-design.md](milestones/23-grounded-llm-token-streaming-design.md) | `llm/{events,base,grounding,groq_streamer,mock_streamer,coordinator}.py`, `STREAMING_LLM_ENABLED=false` default, `GROQ_RESPONSE_MODEL=llama-3.1-8b-instant`, Tier 1/2 grounding + split `<think>` & state-aware mutation guard, 3-phase split-lock shielded CAS commit + `otp_challenge_version`, `raw_text(repr=False)` isolation; Phase 7 independent review fixes verified (`315 passed, 5 skipped` BE; `24 passed` FE; zero live calls) |
+| 24 | Sentence/Clause Buffer & Streaming TTS | Pending | — | Ready to start next |
 | 25 | Full-Duplex Barge-In & Cancellation Propagation | Pending | — | — |
 | 26 | Browser AudioWorklet & Web Audio Queue Management | Pending | — | — |
 | 27 | Live Latency Waterfall Instrumentation | Pending | — | — |
@@ -84,15 +84,15 @@
 
 ## D. Current Development Position
 
-- **Current Phase:** VoiceCare v2 — Phase 4 Complete (Silero VAD v6.3 ONNX & Endpointing Verified)
-- **Current Milestone:** `22 — Silero VAD (ONNX) & Endpointing` (Completed)
+- **Current Phase:** VoiceCare v2 — Phase 5 Complete (Grounded LLM Token Streaming Verified)
+- **Current Milestone:** `23 — Grounded LLM Token Streaming (GroqResponseStreamer)` (Completed)
 - **Already Implemented (v1 Baseline Preserved Intact):**
-  - Monorepo on `main` with M18–M21 published on GitHub `origin/main` (`798d5b32ef44bb19def84719b49f0cd75f900d84`) and clean secret audit (`.env` and `backend/models/` gitignored).
-  - Architecture, API, database, deployment, QA audit, and complete milestone documentation (`docs/00`–`03`, `API_REFERENCE.md`, `DATABASE_SCHEMA.md`, `DEPLOYMENT_AWS_EC2.md`, `QA_TEST_REPORT.md`, `README.md`, and `docs/milestones/01`–`22`).
+  - Monorepo on `main` with M18–M22 published on GitHub `origin/main` (`dadb4cc896767eb0b30dd389906f33d78e40e363`) and clean secret audit (`.env` and `backend/models/` gitignored).
+  - Architecture, API, database, deployment, QA audit, and complete milestone documentation (`docs/00`–`03`, `API_REFERENCE.md`, `DATABASE_SCHEMA.md`, `DEPLOYMENT_AWS_EC2.md`, `QA_TEST_REPORT.md`, `README.md`, and `docs/milestones/01`–`23`).
   - VoiceCare v1 verified baseline intact (14 v1 test files, `24 passed` FE; live external provider tests fail-safe skipped under `ENABLE_LIVE_PROVIDER_TESTS=false`).
-  - VoiceCare v2 Phase 0–4 deliverables: [18-streaming-architecture-analysis.md](milestones/18-streaming-architecture-analysis.md), [STREAMING_PROTOCOL.md](STREAMING_PROTOCOL.md), [19-streaming-protocol-and-session-design.md](milestones/19-streaming-protocol-and-session-design.md), [20-websocket-audio-ingestion.md](milestones/20-websocket-audio-ingestion.md), [21-streaming-stt-abstraction-and-provider-router.md](milestones/21-streaming-stt-abstraction-and-provider-router.md), [22-silero-vad-onnx-endpointing.md](milestones/22-silero-vad-onnx-endpointing.md), `backend/app/core/live_provider_gate.py`, `backend/scripts/download_silero_vad.py`, `backend/app/services/streaming/` (`protocol.py`, `lifecycle.py`, `session_manager.py`, `stt/`, `vad/`), `backend/app/api/routes/ws_voice.py`, Redis `state_version` + `_SAVE_SESSION_CAS_LUA`, typed `ws_*` / `stt_*` / `sarvam_stt_*` / `vad_*` config + `ENABLE_LIVE_PROVIDER_TESTS=false` + 4-ID `ContextVar` logging (**`228 passed, 4 skipped`** total backend pytest with all 4 live provider tests skipped; **`24 passed`** frontend Vitest).
-- **Remaining in Current Milestone:** None (M22 edits intentionally left uncommitted on `main` @ `798d5b3`).
-- **Immediate Next Action:** Review Milestone 22 (and decide whether to commit/push M22) before beginning **Milestone 23 — Grounded LLM Token Streaming (`GroqResponseStreamer`)**.
+  - VoiceCare v2 Phase 0–5 deliverables: [18-streaming-architecture-analysis.md](milestones/18-streaming-architecture-analysis.md), [STREAMING_PROTOCOL.md](STREAMING_PROTOCOL.md), [19-streaming-protocol-and-session-design.md](milestones/19-streaming-protocol-and-session-design.md), [20-websocket-audio-ingestion.md](milestones/20-websocket-audio-ingestion.md), [21-streaming-stt-abstraction-and-provider-router.md](milestones/21-streaming-stt-abstraction-and-provider-router.md), [22-silero-vad-onnx-endpointing.md](milestones/22-silero-vad-onnx-endpointing.md), [23-grounded-llm-token-streaming-design.md](milestones/23-grounded-llm-token-streaming-design.md), `backend/app/core/live_provider_gate.py`, `backend/scripts/download_silero_vad.py`, `backend/app/services/streaming/` (`protocol.py`, `lifecycle.py`, `session_manager.py`, `stt/`, `vad/`, `llm/`), `backend/app/orchestrator/graph.py` (`run_streaming_turn_commit()`, `wait_for_inflight_commits()`), `backend/app/api/routes/ws_voice.py`, Redis `state_version` + `_SAVE_SESSION_CAS_LUA` + `otp_challenge_version`, typed `ws_*` / `stt_*` / `sarvam_stt_*` / `vad_*` / `llm_stream_*` config + `STREAMING_LLM_ENABLED=false` + `ENABLE_LIVE_PROVIDER_TESTS=false` + 4-ID `ContextVar` logging (**`315 passed, 5 skipped`** total backend pytest with all 5 live provider tests skipped; **`24 passed`** frontend Vitest).
+- **Remaining in Current Milestone:** None (M23 edits intentionally left uncommitted on `main` @ `dadb4cc`).
+- **Immediate Next Action:** Review Milestone 23 (and approve Git publication if desired) before beginning **Milestone 24 — Sentence/Clause Buffer & Streaming TTS**.
 
 ---
 
@@ -170,14 +170,14 @@
   ```bash
   cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
   ```
-- **4. Run test suites:** backend `228 passed, 4 skipped` (`ENABLE_LIVE_PROVIDER_TESTS=false` by default skips all 4 live external provider tests with zero API calls); frontend `24 passed`:
+- **4. Run test suites:** backend `315 passed, 5 skipped` (`ENABLE_LIVE_PROVIDER_TESTS=false` by default skips all 5 live external provider tests with zero API calls); frontend `24 passed`:
   ```bash
   # Optional: download and verify local Silero VAD v6.3 ONNX artifact before enabling VAD_ENABLED=true
   cd backend && .venv/bin/python scripts/download_silero_vad.py
   cd backend && .venv/bin/pytest -v -rs
   cd frontend && npm install && npm test
   ```
-  *Live external provider smoke tests (`test_groq_whisper_live_smoke`, `test_elevenlabs_tts_live_smoke`, `test_sarvam_realtime_stt_live_smoke`, `test_groq_batch_streaming_adapter_live_smoke`) are strictly opt-in and require both `ENABLE_LIVE_PROVIDER_TESTS=true` and the provider's API key (see [21-streaming-stt-abstraction-and-provider-router.md](milestones/21-streaming-stt-abstraction-and-provider-router.md)).*
+  *Live external provider smoke tests (`test_groq_whisper_live_smoke`, `test_elevenlabs_tts_live_smoke`, `test_sarvam_realtime_stt_live_smoke`, `test_groq_batch_streaming_adapter_live_smoke`, `test_groq_response_streamer_live_smoke`) are strictly opt-in and require both `ENABLE_LIVE_PROVIDER_TESTS=true` and the provider's API key (see [21-streaming-stt-abstraction-and-provider-router.md](milestones/21-streaming-stt-abstraction-and-provider-router.md) and [23-grounded-llm-token-streaming-design.md](milestones/23-grounded-llm-token-streaming-design.md)).*
 - **4b. Run the frontend (needs backend on :8000):**
   ```bash
   cd frontend && npm run dev   # http://127.0.0.1:5173
@@ -199,6 +199,6 @@
 
 ## J. Next Steps
 
-1. VoiceCare v1 (`17 / 17` + QA Audit) remains intact and verified (`24 passed` FE; v1 backend suite passes inside the `228 passed, 4 skipped` run with live provider tests gated off).
-2. VoiceCare v2 `M18`–`M21` are published on `origin/main` (`798d5b32ef44bb19def84719b49f0cd75f900d84`), and `M22` (Silero VAD v6.3 ONNX Runtime CPU, offline SHA-256 downloader, framing/pre-roll, hysteresis endpointing state machine, locked epoch-fenced state, M21 integration, atomic `session.config`, and `run_connection()` cancel-race fix) is complete and verified locally (`5 / 18` = `27.78%`, uncommitted).
-3. Review Milestone 22 (and decide whether to commit/push M22) before beginning **Milestone 23 — Grounded LLM Token Streaming (`GroqResponseStreamer`)**.
+1. VoiceCare v1 (`17 / 17` + QA Audit) remains intact and verified (`24 passed` FE; v1 backend suite passes inside the `315 passed, 5 skipped` run with live provider tests gated off).
+2. VoiceCare v2 `M18`–`M22` are published on `origin/main` (`dadb4cc896767eb0b30dd389906f33d78e40e363`), and `M23` (Grounded LLM Token Streaming via `GroqResponseStreamer`, Tier 1/2 policy + split `<think>` & mutation guard, 3-phase split-lock shielded CAS commit + `otp_challenge_version`, `raw_text(repr=False)` isolation, and Phase 7 independent review fixes) is complete and verified locally (`6 / 18` = `33.33%`, uncommitted).
+3. Review Milestone 23 (and approve Git publication if desired) before beginning **Milestone 24 — Sentence/Clause Buffer & Streaming TTS**.
