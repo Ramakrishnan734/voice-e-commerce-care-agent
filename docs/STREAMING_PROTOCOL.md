@@ -84,12 +84,12 @@ Audio payloads travel exclusively as **raw WebSocket Binary frames** (no Base64 
 
 ### 2.3 Codec Table & Uplink/Downlink Policy
 
-| Code | Name | Sample Rate / Format | Allowed Direction | Canonical Use |
+| Code | Name (JSON identifier) | Sample Rate / Format | Allowed Direction | Canonical Use |
 |---|---|---|---|---|
-| `0x01` | `PCM_S16LE_16K` | 16 kHz, mono, Int16 LE (`32 B/ms`) | Uplink & Downlink | Browser AudioWorklet uplink (512 samples = 32 ms = 1024 B) & Sarvam/ElevenLabs 16 kHz PCM |
-| `0x02` | `PCM_S16LE_24K` | 24 kHz, mono, Int16 LE (`48 B/ms`) | Downlink (preferred TTS) | High-clarity streaming TTS output |
-| `0x03` | `MP3` | MPEG Layer-3 compressed stream | **Downlink ONLY** | Legacy/free-tier TTS fallback (e.g., ElevenLabs tier lacking raw PCM) |
-| `0x04` | `PCM_S16LE_8K` | 8 kHz, mono, Int16 LE (`16 B/ms`) | Uplink & Downlink | Telephony / narrowband benchmark compatibility |
+| `0x01` | `PCM_S16LE_16K` (`pcm_s16le_16k`) | 16 kHz, mono, Int16 LE (`32 B/ms`) | Uplink & Downlink | Browser AudioWorklet uplink (512 samples = 32 ms = 1024 B) & Sarvam/ElevenLabs 16 kHz PCM |
+| `0x02` | `PCM_S16LE_24K` (`pcm_s16le_24k`) | 24 kHz, mono, Int16 LE (`48 B/ms`) | Downlink (preferred TTS) | High-clarity streaming TTS output |
+| `0x03` | `MP3` (`mp3`) | MPEG Layer-3 compressed stream | **Downlink ONLY** | Legacy/free-tier TTS fallback (e.g., ElevenLabs tier lacking raw PCM) |
+| `0x04` | `PCM_S16LE_8K` (`pcm_s16le_8k`) | 8 kHz, mono, Int16 LE (`16 B/ms`) | Uplink & Downlink | Telephony / narrowband benchmark compatibility |
 
 ### 2.4 Binary Frame Validation Rules
 
@@ -172,8 +172,8 @@ Required top-level fields: `v` (`== 2`), `type` (non-empty string), `session_id`
 
 | Event `type` | `payload` Schema | Purpose |
 |---|---|---|
-| `session.start` | `{client_version, stt_provider?, tts_provider?, response_mode: "llm_stream" \| "deterministic", audio: {sample_rate: 16000, channels: 1, encoding: "pcm_s16le", frame_ms: 32}}` | Negotiate stream settings immediately after connect |
-| `session.config` | `{stt_provider?, tts_provider?, tts_voice_id?, response_mode?, vad?: {speech_threshold, min_speech_ms, min_silence_ms, barge_in_enabled}}` | Live provider / mode / VAD tuning between turns |
+| `session.start` | `{client_version, stt_provider?, tts_provider?, tts_voice_id?, tts_codec?, response_mode: "llm_stream" \| "deterministic", audio: {sample_rate: 16000, channels: 1, encoding: "pcm_s16le", frame_ms: 32}}` | Negotiate stream settings immediately after connect |
+| `session.config` | `{stt_provider?, tts_provider?, tts_voice_id?, tts_codec?, response_mode?, vad?: {speech_threshold, min_speech_ms, min_silence_ms, barge_in_enabled}}` | Live provider / mode / VAD tuning between turns (applies atomically; TTS changes affect Turn N+1) |
 | `audio.input.end` | `{reason: "manual_stop" \| "mute" \| "eos"}` | Explicit utterance endpoint fallback (push-to-talk or VAD bypass) |
 | `response.cancel` | `{target_generation_id, reason: "user_stop" \| "barge_in" \| "otp_submit" \| "new_turn"}` | Client-initiated immediate cancellation request (rate-limited) |
 | `metrics.playback_ack` | `{event: "first_audio_played" \| "playback_stopped" \| "playback_ended", generation_id, client_ts_ms, played_ms?}` | Client-side clock anchors for true audible **TTFA** & effective **barge-in stop** |
@@ -184,7 +184,7 @@ Required top-level fields: `v` (`== 2`), `type` (non-empty string), `session_id`
 
 | Event `type` | `payload` Schema | Purpose |
 |---|---|---|
-| `session.ready` | `{active_generation_id, state_version, stt_provider, stt_streaming, tts_provider, tts_streaming, response_mode, vad_enabled, max_binary_bytes: 65536, max_json_bytes: 32768, extensions: []}` | Handshake confirmation with real provider capabilities |
+| `session.ready` | `{active_generation_id, state_version, stt_provider, stt_streaming, tts_provider, tts_streaming, tts_codec?, tts_sample_rate?, tts_voice_id?, tts_alignment_supported, response_mode, vad_enabled, max_binary_bytes: 65536, max_json_bytes: 32768, extensions: []}` | Handshake confirmation with real provider capabilities |
 | `vad.speech_start` | `{probability, frame_seq, vad_onset_ms}` | Silero VAD confirmed speech onset |
 | `vad.speech_end` | `{speech_duration_ms, silence_duration_ms, vad_endpoint_ms}` | Utterance endpoint finalized (`TTFA` start anchor) |
 | `transcript.partial` | `{text, provider, latency_ms, is_sanitized: true}` | Interim streaming STT result (only emitted by true streaming STT) |
@@ -193,7 +193,9 @@ Required top-level fields: `v` (`== 2`), `type` (non-empty string), `session_id`
 | `llm.response_start` | `{mode: "llm_stream" \| "deterministic", model?}` | Signals start of response generation |
 | `llm.token` | `{delta, index}` | Genuine incremental SSE token from `GroqResponseStreamer` (never emitted for templated text) |
 | `llm.response_end` | `{full_text, ttft_ms, total_ms, grounded: true, fallback_used: false}` | Complete text record matching audio |
-| `tts.audio_end` | `{provider, codec, total_bytes, chunks_sent, ttfb_ms, total_ms, tts_fallback}` | All TTS binary chunks for `generation_id` dispatched |
+| `tts.audio_start` | `{provider, model, codec, sample_rate, channels, voice_id, alignment_enabled, source_mode}` | Precedes first binary `0x02` TTS chunk for `generation_id` (emitted lazily on first audio chunk) |
+| `tts.alignment` | `{chars, start_times_ms, durations_ms, chunk_index, normalized, offset_chars}` | Optional character-level alignment metadata (only when `TTS_EMIT_ALIGNMENT=true` and supported by provider; fenced on child `tts_token`, oversized frames dropped) |
+| `tts.audio_end` | `{provider, codec, total_bytes, chunks_sent, ttfb_ms, total_ms, tts_fallback, audio_duration_ms?, finish_reason: "completed" \| "truncated" \| "fallback", fallback_reason?}` | Authoritative end marker for `generation_id` emitted on parent token (suppressed only on external cancel or `tts_audio_start_rejected`) |
 | `response.interrupted` | `{cancelled_generation_id, active_generation_id, reason, cancelled_at_stage: "llm" \| "tts" \| "playback" \| "idle", cancel_propagation_ms}` | Authoritative cancellation fence broadcast to flush browser queue |
 | `turn.superseded` | `{discarded_turn_id, reason: "version_conflict_auth_transition" \| "version_conflict_stale_turn" \| "session_ended" \| "cancelled"}` | Explains why an in-flight turn aborted during optimistic commit |
 | `metrics.turn_waterfall` | `{turn_id, response_id, generation_id, mode, providers, stages_ms: {vad_endpoint_ms, stt_first_partial_ms, stt_final_ms, llm_route_ms, db_agent_ms, llm_ttft_ms, sentence_buffer_ms, tts_ttfb_ms, e2e_server_ttfa_ms}, barge_in_ms?}` | Per-turn raw measurements for live waterfall UI |
@@ -237,6 +239,8 @@ stateDiagram-v2
     SPEAKING --> ENDED: session.end / goodbye (after drain)
     ENDED --> CLOSED: tasks cancelled, Redis cleaned if hangup
 ```
+
+> **Interim M24–M25 transition note:** Until M26 wires browser `metrics.playback_ack(playback_ended)`, the backend transitions `SPEAKING -> LISTENING` in `_run_response_turn()`'s `finally` block once `tts.audio_end` has been enqueued for the turn. M26 will refine this transition to wait on client playback acknowledgment where enabled.
 
 ---
 
