@@ -38,6 +38,13 @@ from app.services.streaming.lifecycle import ActiveStreamRegistry
 from app.services.streaming.llm import GroqResponseStreamer, StreamingResponseCoordinator
 from app.services.streaming.session_manager import StreamingSessionManager
 from app.services.streaming.stt.router import create_stt_provider_router
+from app.services.streaming.tts import (
+    ElevenLabsStreamingTTSProvider,
+    MockStreamingTTSProvider,
+    StreamingTTSProvider,
+    TTSProviderRouter,
+    create_tts_provider_router,
+)
 from app.services.streaming.vad import EndpointingConfig, SileroONNXVADEngine, VADEngine
 from app.services.stt import GroqWhisperSTTService, create_stt_service
 from app.services.tts import create_tts_service
@@ -118,7 +125,6 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             groq_stt_service=stt_service if isinstance(stt_service, GroqWhisperSTTService) else None,
         )
         llm_streamer: Optional[GroqResponseStreamer] = None
-        response_coordinator: Optional[StreamingResponseCoordinator] = None
         if app_settings.streaming_llm_enabled:
             llm_streamer = GroqResponseStreamer(
                 api_key=app_settings.groq_api_key,
@@ -130,6 +136,28 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 temperature=app_settings.llm_stream_temperature,
                 max_tokens=app_settings.llm_stream_max_tokens,
             )
+
+        tts_streaming_provider: Optional[StreamingTTSProvider] = None
+        tts_router: Optional[TTSProviderRouter] = None
+        if app_settings.streaming_tts_enabled:
+            if app_settings.tts_provider.strip().lower() == "mock":
+                mock_tts = MockStreamingTTSProvider()
+                tts_streaming_provider = mock_tts
+                tts_router = create_tts_provider_router(app_settings, mock_provider=mock_tts)
+            else:
+                el_tts = ElevenLabsStreamingTTSProvider(
+                    api_key=app_settings.elevenlabs_api_key,
+                    base_url=app_settings.elevenlabs_base_url,
+                    model_id=app_settings.elevenlabs_model_id,
+                    connect_timeout_seconds=app_settings.tts_connect_timeout_seconds,
+                    first_audio_timeout_seconds=app_settings.tts_first_audio_timeout_seconds,
+                    stream_timeout_seconds=app_settings.tts_stream_timeout_seconds,
+                )
+                tts_streaming_provider = el_tts
+                tts_router = create_tts_provider_router(app_settings, elevenlabs_provider=el_tts)
+
+        response_coordinator: Optional[StreamingResponseCoordinator] = None
+        if app_settings.streaming_llm_enabled or app_settings.streaming_tts_enabled:
             response_coordinator = StreamingResponseCoordinator(
                 orchestrator=orchestrator,
                 llm_provider=llm_streamer,
@@ -142,6 +170,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             session_store=session_store,
             registry=active_stream_registry,
             stt_router=stt_router,
+            tts_router=tts_router,
             response_coordinator=response_coordinator,
             vad_engine=vad_engine,
             vad_config=vad_config,
@@ -154,6 +183,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             cancel_rate_limit_max=app_settings.ws_cancel_rate_limit_max,
             cancel_rate_limit_window_seconds=app_settings.ws_cancel_rate_limit_window_seconds,
             default_response_mode=app_settings.ws_default_response_mode.strip().lower(),
+            tts_backpressure_timeout_seconds=app_settings.tts_backpressure_timeout_seconds,
         )
 
         fastapi_app.state.settings = app_settings
@@ -170,6 +200,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fastapi_app.state.stt_service = stt_service
         fastapi_app.state.stt_router = stt_router
         fastapi_app.state.llm_streamer = llm_streamer
+        fastapi_app.state.tts_provider = tts_streaming_provider
+        fastapi_app.state.tts_router = tts_router
         fastapi_app.state.response_coordinator = response_coordinator
         fastapi_app.state.vad_engine = vad_engine
         fastapi_app.state.tts_service = tts_service
@@ -189,6 +221,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         finally:
             await active_stream_registry.close_all("server_shutdown")
             await orchestrator.wait_for_inflight_commits(timeout=5.0)
+            if tts_streaming_provider is not None:
+                try:
+                    await tts_streaming_provider.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Error closing streaming TTS provider during shutdown",
+                        extra={"event": "app.shutdown_error", "data": {"error_type": type(exc).__name__}},
+                    )
             if llm_streamer is not None:
                 try:
                     await llm_streamer.close()

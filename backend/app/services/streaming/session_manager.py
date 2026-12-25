@@ -53,6 +53,13 @@ from app.services.streaming.stt.events import (
     STTTranscriptHandoff,
 )
 from app.services.streaming.stt.router import STTProviderRouter, STTRouteDecision
+from app.services.streaming.tts.events import (
+    TTSCapabilityError,
+    TTSConfigurationError,
+    TTSVoiceValidationError,
+    validate_voice_id,
+)
+from app.services.streaming.tts.router import TTSProviderRouter, TTSRouteDecision
 from app.services.streaming.vad import (
     EndpointingConfig,
     EndpointingStateMachine,
@@ -93,6 +100,7 @@ class StreamingSession:
         session_store: RedisSessionStore,
         registry: ActiveStreamRegistry,
         stt_router: Optional[STTProviderRouter] = None,
+        tts_router: Optional[TTSProviderRouter] = None,
         on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
         response_coordinator: Optional[Any] = None,
         vad_engine: Optional[VADEngine] = None,
@@ -106,6 +114,7 @@ class StreamingSession:
         cancel_rate_limit_max: int = 10,
         cancel_rate_limit_window_seconds: float = 5.0,
         default_response_mode: str = "llm_stream",
+        tts_backpressure_timeout_seconds: float = 3.0,
         start_uplink_consumer: bool = True,
     ) -> None:
         self.session_id = session_id
@@ -113,6 +122,7 @@ class StreamingSession:
         self.session_store = session_store
         self.registry = registry
         self._stt_router = stt_router
+        self._tts_router = tts_router
         self._on_final_transcript = on_final_transcript
         self._response_coordinator = response_coordinator
         self._vad_pipeline: Optional[EndpointingStateMachine] = (
@@ -129,6 +139,7 @@ class StreamingSession:
         self.response_mode = (
             default_response_mode if default_response_mode in _VALID_RESPONSE_MODES else "llm_stream"
         )
+        self._tts_backpressure_timeout_seconds = tts_backpressure_timeout_seconds
         self.start_uplink_consumer = start_uplink_consumer
 
         self.state: StreamLifecycleState = StreamLifecycleState.CONNECTING
@@ -139,6 +150,10 @@ class StreamingSession:
         self.active_response_id: Optional[str] = None
 
         self._stt_route: Optional[STTRouteDecision] = None
+        self._tts_route: Optional[TTSRouteDecision] = None
+        self._tts_session_active: bool = False
+        self._tts_active_owner: Optional[TurnCancellationToken] = None
+        self._goodbye_token: Optional[TurnCancellationToken] = None
         self._stt_turn_counter: int = 0
         self._response_counter: int = 0
         self._counted_turn_ids: set[str] = set()
@@ -148,6 +163,7 @@ class StreamingSession:
         self._active_vad_turn_id: Optional[str] = None
         self._inflight_stt_tokens: set[TurnCancellationToken] = set()
         self._pending_stt_cleanup_tokens: list[TurnCancellationToken] = []
+        self._pending_response_cleanup_tokens: list[TurnCancellationToken] = []
         self._last_uplink_codec: int = CODEC_PCM_S16LE_16K
         self.last_transcript_handoff: Optional[STTTranscriptHandoff] = None
 
@@ -209,9 +225,14 @@ class StreamingSession:
         *,
         turn_id: Optional[str] = None,
         response_id: Optional[str] = None,
+        advance_fence: bool = True,
     ) -> TurnCancellationToken:
-        """Advance monotonic `generation_id` and create a fresh `TurnCancellationToken`."""
-        new_gen = self.generation_fence.advance()
+        """Optionally advance monotonic `generation_id` and create a fresh token."""
+        new_gen = (
+            self.generation_fence.advance()
+            if advance_fence
+            else self.generation_fence.active_generation_id
+        )
         self.active_turn_id = turn_id
         self.active_response_id = response_id
         token = TurnCancellationToken(generation_id=new_gen)
@@ -232,10 +253,76 @@ class StreamingSession:
         if self.active_token is token:
             self.active_token = None
 
+    def _queue_response_cleanup(self, token: Optional[TurnCancellationToken]) -> None:
+        if token is not None and token not in self._pending_response_cleanup_tokens:
+            self._pending_response_cleanup_tokens.append(token)
+
+    async def _run_pending_response_cleanups(self, *, timeout_per_token: float = 1.0) -> None:
+        """Run cleanups for all detached response tokens once, bounded per token (L6)."""
+        pending = list(self._pending_response_cleanup_tokens)
+        self._pending_response_cleanup_tokens.clear()
+        for resp_tok in pending:
+            try:
+                await asyncio.wait_for(resp_tok.run_cleanups(), timeout=timeout_per_token)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Timed out running detached response cleanup",
+                    extra={
+                        "event": "ws.response_cleanup_timeout",
+                        "data": {
+                            "generation_id": resp_tok.generation_id,
+                            "timeout_seconds": timeout_per_token,
+                        },
+                    },
+                )
+
+    @property
+    def active_tts_route(self) -> Optional[TTSRouteDecision]:
+        return self._tts_route
+
+    @property
+    def is_tts_session_active(self) -> bool:
+        return self._tts_session_active
+
+    def set_tts_session_active(
+        self,
+        active: bool,
+        *,
+        owner: Optional[TurnCancellationToken] = None,
+    ) -> None:
+        if active:
+            self._tts_session_active = True
+            self._tts_active_owner = owner
+            return
+        if (
+            owner is None
+            or self._tts_active_owner is None
+            or self._tts_active_owner is owner
+        ):
+            self._tts_session_active = False
+            self._tts_active_owner = None
+
+    def purge_stale_downlink(self) -> int:
+        """Purge stale/cancelled downlink items and update `_downlink_idle` if drained."""
+        removed = self.downlink_queue.purge_stale(self.generation_fence)
+        if self.downlink_queue.size == 0 and not self._downlink_sending:
+            self._downlink_idle.set()
+        return removed
+
+    def _compute_cancelled_stage(self, prev_state: StreamLifecycleState) -> str:
+        """Compute cancelled_at_stage with M24-M1 precedence."""
+        if prev_state == StreamLifecycleState.SPEAKING:
+            return "playback"
+        if self._tts_session_active:
+            return "tts"
+        if prev_state == StreamLifecycleState.PROCESSING:
+            return "llm"
+        return "idle"
+
     def begin_goodbye_drain(self, token: TurnCancellationToken) -> None:
-        """Lock out new turn supersession while draining goodbye response frames (M3)."""
+        """Lock out new turn supersession while keeping goodbye token cancellable (M24-H7)."""
         self._draining_for_close = True
-        self.detach_active_token(token)
+        self._goodbye_token = token
 
     def mark_turn_counted(self, turn_id: Optional[str]) -> None:
         """Count a logical user turn once without double-counting VAD and manual EOS."""
@@ -253,25 +340,24 @@ class StreamingSession:
             return
 
         prev_token = self.active_token
+        superseded_active = False
         if prev_token is not None and not prev_token.is_cancelled:
+            superseded_active = True
             prev_state = self.state
+            stage = self._compute_cancelled_stage(prev_state)
             cancelled_gen = self.generation_fence.active_generation_id
             prev_turn_id = self.active_turn_id
             prev_response_id = self.active_response_id
             prev_token.cancel(reason="new_turn")
+            self.set_tts_session_active(False)
+            self._queue_response_cleanup(prev_token)
             self.active_token = None
+            # Single generation_fence advance on overlap (L7).
             new_fence_gen = self.generation_fence.advance()
             purged = self.downlink_queue.purge_stale(self.generation_fence)
             if self.downlink_queue.size == 0 and not self._downlink_sending:
                 self._downlink_idle.set()
             self.cancellations_count += 1
-            stage = (
-                "playback"
-                if prev_state == StreamLifecycleState.SPEAKING
-                else "llm"
-                if prev_state == StreamLifecycleState.PROCESSING
-                else "idle"
-            )
             self.send_control_event(
                 "response.interrupted",
                 {
@@ -288,12 +374,16 @@ class StreamingSession:
                 fenced=False,
             )
         else:
+            if prev_token is not None:
+                self._queue_response_cleanup(prev_token)
+                self.active_token = None
             prev_token = None
 
         response_id = self._allocate_response_id()
         new_token = self.begin_response_generation(
             turn_id=handoff.turn_id,
             response_id=response_id,
+            advance_fence=not superseded_active,
         )
         self.state = StreamLifecycleState.PROCESSING
         task = self._spawn_task(
@@ -318,7 +408,8 @@ class StreamingSession:
         coordinator = self._response_coordinator
         try:
             if prev_token is not None:
-                await prev_token.run_cleanups()
+                self._queue_response_cleanup(prev_token)
+            await self._run_pending_response_cleanups()
             if coordinator is None or token.is_cancelled:
                 return
             await coordinator.handle_transcript_handoff(
@@ -349,8 +440,16 @@ class StreamingSession:
                 )
         finally:
             await token.run_cleanups()
+            if self._goodbye_token is token:
+                self._goodbye_token = None
+            if self.active_token is token:
+                self.set_tts_session_active(False)
             self.detach_active_token(token)
-            if self.state == StreamLifecycleState.PROCESSING and not token.is_cancelled:
+            if (
+                self.state in (StreamLifecycleState.PROCESSING, StreamLifecycleState.SPEAKING)
+                and not token.is_cancelled
+                and not self._draining_for_close
+            ):
                 self.state = StreamLifecycleState.LISTENING
 
     def _cancel_active_stt_turn(self, reason: str) -> None:
@@ -405,7 +504,14 @@ class StreamingSession:
             token = self.active_token
             if token is not None:
                 token.cancel(reason=reason)
+                self._queue_response_cleanup(token)
                 self.active_token = None
+            gb_token = self._goodbye_token
+            if gb_token is not None:
+                gb_token.cancel(reason=reason)
+                self._queue_response_cleanup(gb_token)
+                self._goodbye_token = None
+            self.set_tts_session_active(False)
             self.generation_fence.advance()
             self.downlink_queue.purge_stale(self.generation_fence)
             if self.downlink_queue.size == 0 and not self._downlink_sending:
@@ -438,10 +544,16 @@ class StreamingSession:
                 "cancel_propagation_ms": 0.0,
             }
 
+        stage = (
+            stage_override
+            if stage_override is not None
+            else self._compute_cancelled_stage(prev_state)
+        )
         cancelled_gen = self.generation_fence.active_generation_id
         cancelled_turn_id = self.active_turn_id
         cancelled_response_id = self.active_response_id
         token = self.active_token
+        gb_token = self._goodbye_token
         if cancel_stt_and_vad:
             if self._vad_pipeline is not None:
                 self._vad_pipeline.reset(reason)
@@ -449,7 +561,13 @@ class StreamingSession:
 
         if token is not None:
             token.cancel(reason=reason)
+            self._queue_response_cleanup(token)
             self.active_token = None
+        if gb_token is not None:
+            gb_token.cancel(reason=reason)
+            self._queue_response_cleanup(gb_token)
+            self._goodbye_token = None
+        self.set_tts_session_active(False)
 
         new_gen = self.generation_fence.advance()
         purged = self.downlink_queue.purge_stale(self.generation_fence)
@@ -457,22 +575,10 @@ class StreamingSession:
             self._downlink_idle.set()
         self.cancellations_count += 1
 
-        if stage_override is not None:
-            stage = stage_override
-        elif prev_state == StreamLifecycleState.SPEAKING:
-            stage = "playback"
-        elif prev_state == StreamLifecycleState.PROCESSING:
-            stage = "llm"
-        else:
-            stage = "idle"
-
         if prev_state in (StreamLifecycleState.SPEAKING, StreamLifecycleState.PROCESSING):
             self.state = StreamLifecycleState.INTERRUPTING
 
-        if token is not None:
-            await token.run_cleanups()
-        await self._run_pending_stt_cleanups()
-
+        # Emit response.interrupted synchronously BEFORE awaiting remote close cleanups (M24-H5).
         cancel_ms = round((time.perf_counter() - started) * 1000.0, 3)
         payload = {
             "cancelled_generation_id": cancelled_gen,
@@ -494,6 +600,9 @@ class StreamingSession:
             )
             if self.state == StreamLifecycleState.INTERRUPTING:
                 self.state = StreamLifecycleState.LISTENING
+
+        await self._run_pending_response_cleanups()
+        await self._run_pending_stt_cleanups()
 
         self._bind_log_context()
         logger.info(
@@ -560,8 +669,12 @@ class StreamingSession:
         payload: bytes,
         generation_id: int,
         flags: int = 0x00,
+        cancel_token: Optional[TurnCancellationToken] = None,
     ) -> bool:
         """Pack and enqueue a generation-fenced downlink binary audio chunk."""
+        if cancel_token is not None and cancel_token.is_cancelled:
+            self.downlink_queue.stale_dropped_count += 1
+            return False
         if not self.generation_fence.allows(generation_id):
             self.downlink_queue.stale_dropped_count += 1
             return False
@@ -576,12 +689,90 @@ class StreamingSession:
             max_payload_bytes=self.max_binary_payload_bytes,
         )
         enqueued = self.downlink_queue.enqueue(
-            DownlinkItem(generation_id=generation_id, is_binary=True, data=raw),
+            DownlinkItem(
+                generation_id=generation_id,
+                is_binary=True,
+                data=raw,
+                cancel_token=cancel_token,
+            ),
             self.generation_fence,
         )
         if enqueued:
             self._downlink_idle.clear()
         return enqueued
+
+    async def send_audio_chunk_paced(
+        self,
+        *,
+        codec: int,
+        payload: bytes,
+        generation_id: int,
+        flags: int = 0x00,
+        cancel_token: Optional[TurnCancellationToken] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> tuple[bool, str]:
+        """Validate, cooperatively wait for control-safe headroom, then pack & enqueue audio.
+
+        Allocates `_downlink_audio_seq` strictly AFTER space is confirmed so cancellations
+        and timeouts never introduce phantom sequence gaps (`M24-M4`).
+        """
+        # Validate header fields, payload bounds, and PCM alignment BEFORE waiting.
+        pack_binary_frame(
+            frame_type=0x02,
+            codec=codec,
+            generation_id=generation_id,
+            seq=1,
+            ts_ms=0,
+            payload=payload,
+            flags=flags,
+            max_payload_bytes=self.max_binary_payload_bytes,
+        )
+        wait_timeout = (
+            self._tts_backpressure_timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        ok, reason = await self.downlink_queue.wait_for_space(
+            fence=self.generation_fence,
+            generation_id=generation_id,
+            cancel_token=cancel_token,
+            close_event=self._close_requested_event,
+            timeout_seconds=wait_timeout,
+        )
+        if not ok:
+            return False, reason
+        if self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+            return False, "session_closed"
+        if cancel_token is not None and cancel_token.is_cancelled:
+            self.downlink_queue.stale_dropped_count += 1
+            return False, "cancelled"
+        if not self.generation_fence.allows(generation_id):
+            self.downlink_queue.stale_dropped_count += 1
+            return False, "stale_generation"
+
+        raw = pack_binary_frame(
+            frame_type=0x02,
+            codec=codec,
+            generation_id=generation_id,
+            seq=self._next_audio_seq(),
+            ts_ms=self.relative_ts_ms(),
+            payload=payload,
+            flags=flags,
+            max_payload_bytes=self.max_binary_payload_bytes,
+        )
+        enqueued = self.downlink_queue.enqueue(
+            DownlinkItem(
+                generation_id=generation_id,
+                is_binary=True,
+                data=raw,
+                cancel_token=cancel_token,
+            ),
+            self.generation_fence,
+        )
+        if enqueued:
+            self._downlink_idle.clear()
+            return True, "ok"
+        return False, "downlink_enqueue_rejected"
 
     def _emit_error(self, code: str, message: str, *, recoverable: bool, retryable: bool) -> None:
         self.send_control_event(
@@ -844,7 +1035,14 @@ class StreamingSession:
             token = self.active_token
             if token is not None:
                 token.cancel(reason=end_reason)
+                self._queue_response_cleanup(token)
                 self.active_token = None
+            gb_token = self._goodbye_token
+            if gb_token is not None:
+                gb_token.cancel(reason=end_reason)
+                self._queue_response_cleanup(gb_token)
+                self._goodbye_token = None
+            self.set_tts_session_active(False)
             self.generation_fence.advance()
             self.downlink_queue.purge_stale(self.generation_fence)
             if self.downlink_queue.size == 0 and not self._downlink_sending:
@@ -936,6 +1134,116 @@ class StreamingSession:
             self._stt_route = decision
         return True
 
+    def _validate_tts_route(
+        self,
+        payload: dict[str, Any],
+        *,
+        is_start: bool,
+    ) -> tuple[bool, bool, Optional[TTSRouteDecision]]:
+        """Validate optional tts_provider / tts_voice_id / tts_codec without mutating state."""
+        raw_provider = payload.get("tts_provider")
+        raw_voice_id = payload.get("tts_voice_id")
+        raw_codec = payload.get("tts_codec")
+        explicit = (
+            raw_provider is not None
+            or raw_voice_id is not None
+            or raw_codec is not None
+        )
+
+        # Always validate voice_id format to reject injection payloads even if TTS disabled.
+        if raw_voice_id is not None:
+            try:
+                validate_voice_id(raw_voice_id)
+            except TTSVoiceValidationError as exc:
+                self._emit_error(
+                    exc.code,
+                    exc.message,
+                    recoverable=True,
+                    retryable=False,
+                )
+                return False, False, None
+
+        if raw_provider is not None and (
+            not isinstance(raw_provider, str) or not raw_provider.strip()
+        ):
+            self._emit_error(
+                "invalid_tts_provider",
+                "tts_provider must be a non-empty string.",
+                recoverable=True,
+                retryable=False,
+            )
+            return False, False, None
+
+        if raw_codec is not None and (
+            not isinstance(raw_codec, str) or not raw_codec.strip()
+        ):
+            self._emit_error(
+                "invalid_tts_codec",
+                "tts_codec must be a non-empty string.",
+                recoverable=True,
+                retryable=False,
+            )
+            return False, False, None
+
+        if self._tts_router is None:
+            if explicit:
+                self._emit_error(
+                    "tts_disabled",
+                    "Streaming TTS is not enabled on this server.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return False, False, None
+            return True, False, None
+
+        if not is_start and not explicit:
+            return True, False, self._tts_route
+
+        # Preserve existing session voice/codec/provider when partially overriding in session.config.
+        eff_provider = raw_provider
+        eff_codec = raw_codec
+        eff_voice_id = raw_voice_id
+        if not is_start and self._tts_route is not None:
+            if eff_provider is None:
+                eff_provider = self._tts_route.provider_name
+            if eff_codec is None:
+                eff_codec = self._tts_route.codec_name
+            if eff_voice_id is None:
+                eff_voice_id = self._tts_route.voice_id
+
+        try:
+            decision = self._tts_router.resolve(
+                requested_provider=eff_provider,
+                requested_codec=eff_codec,
+                requested_voice_id=eff_voice_id,
+            )
+        except (TTSVoiceValidationError, TTSCapabilityError, TTSConfigurationError) as exc:
+            if explicit or not is_start or exc.code != "tts_not_configured":
+                self._emit_error(
+                    exc.code,
+                    exc.message,
+                    recoverable=True,
+                    retryable=False,
+                )
+                return False, False, None
+            # Keyless dev/CI startup degrades cleanly to tts_provider="none", tts_streaming=False.
+            return True, True, None
+
+        return True, True, decision
+
+    def _resolve_tts_route(
+        self,
+        payload: dict[str, Any],
+        *,
+        is_start: bool,
+    ) -> bool:
+        ok, should_update, decision = self._validate_tts_route(payload, is_start=is_start)
+        if not ok:
+            return False
+        if should_update:
+            self._tts_route = decision
+        return True
+
     async def _handle_session_start(self, payload: dict[str, Any]) -> Optional[int]:
         req_mode = payload.get("response_mode")
         if req_mode is not None:
@@ -947,7 +1255,6 @@ class StreamingSession:
                     retryable=False,
                 )
                 return None
-            self.response_mode = req_mode
 
         audio_cfg = payload.get("audio")
         if audio_cfg is not None:
@@ -971,8 +1278,19 @@ class StreamingSession:
                 )
                 return None
 
-        if not self._resolve_stt_route(payload, is_start=True):
+        stt_ok, stt_upd, stt_dec = self._validate_stt_route(payload, is_start=True)
+        if not stt_ok:
             return None
+        tts_ok, tts_upd, tts_dec = self._validate_tts_route(payload, is_start=True)
+        if not tts_ok:
+            return None
+
+        if req_mode is not None:
+            self.response_mode = req_mode
+        if stt_upd:
+            self._stt_route = stt_dec
+        if tts_upd:
+            self._tts_route = tts_dec
 
         try:
             session_state = await self.session_store.get_session(self.session_id)
@@ -1014,6 +1332,14 @@ class StreamingSession:
             else None
         )
 
+        # Honest capability advertisement: gate tts_streaming on coordinator presence (M24-H1).
+        tts_route = self._tts_route
+        tts_streaming = bool(
+            self._response_coordinator is not None
+            and tts_route is not None
+            and tts_route.capabilities.supports_streaming_output
+        )
+
         self.state = StreamLifecycleState.READY
         # Honest capabilities: streaming=true only when a real streaming provider is active.
         self.send_control_event(
@@ -1027,8 +1353,14 @@ class StreamingSession:
                 "stt_fallback_used": stt_fallback_used,
                 "llm_streaming": llm_streaming,
                 "llm_model": llm_model,
-                "tts_provider": "none",
-                "tts_streaming": False,
+                "tts_provider": tts_route.provider_name if tts_streaming and tts_route else "none",
+                "tts_streaming": tts_streaming,
+                "tts_codec": tts_route.codec_name if tts_streaming and tts_route else None,
+                "tts_sample_rate": tts_route.sample_rate if tts_streaming and tts_route else None,
+                "tts_voice_id": tts_route.voice_id if tts_streaming and tts_route else None,
+                "tts_alignment_supported": bool(
+                    tts_streaming and tts_route and tts_route.capabilities.supports_alignment
+                ),
                 "response_mode": self.response_mode,
                 "vad_enabled": self._vad_pipeline is not None,
                 "max_binary_bytes": self.max_binary_payload_bytes,
@@ -1048,6 +1380,8 @@ class StreamingSession:
                     "stt_mode": stt_mode,
                     "stt_streaming": stt_streaming,
                     "llm_streaming": llm_streaming,
+                    "tts_provider": tts_route.provider_name if tts_streaming and tts_route else "none",
+                    "tts_streaming": tts_streaming,
                     "vad_enabled": self._vad_pipeline is not None,
                 },
             },
@@ -1097,10 +1431,16 @@ class StreamingSession:
                 )
                 return None
 
-        # Step C: Validate optional STT route without mutating state.
+        # Step C: Validate optional STT and TTS routes without mutating state.
         prev_route = self._stt_route
         ok, should_update_route, new_route = self._validate_stt_route(payload, is_start=False)
         if not ok:
+            return None
+
+        tts_ok, should_update_tts, new_tts_route = self._validate_tts_route(
+            payload, is_start=False
+        )
+        if not tts_ok:
             return None
 
         # Step D: Commit all validated changes atomically.
@@ -1112,6 +1452,8 @@ class StreamingSession:
             vad_changed = True
         if should_update_route:
             self._stt_route = new_route
+        if should_update_tts:
+            self._tts_route = new_tts_route
         route_changed = self._stt_route != prev_route
         if route_changed and self._vad_pipeline is not None and not vad_changed:
             self._vad_pipeline.reset("config_changed")
@@ -1128,6 +1470,8 @@ class StreamingSession:
                     "response_mode": self.response_mode,
                     "stt_provider": self._stt_route.provider_name if self._stt_route else "none",
                     "stt_mode": self._stt_route.effective_mode if self._stt_route else "none",
+                    "tts_provider": self._tts_route.provider_name if self._tts_route else "none",
+                    "tts_codec": self._tts_route.codec_name if self._tts_route else None,
                     "vad_enabled": self._vad_pipeline is not None,
                     "vad_changed": vad_changed,
                 },
@@ -1140,6 +1484,10 @@ class StreamingSession:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    def spawn_tracked_task(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
+        """Register a coordinator- or session-owned background task for tracked cleanup."""
+        return self._spawn_task(coro, name=name)
 
     def start_background_tasks(self) -> None:
         """Start tracked downlink sender, heartbeat watchdog, and optional uplink STT consumer."""
@@ -1673,6 +2021,13 @@ class StreamingSession:
         self.active_token = None
         if token is not None:
             token.cancel(reason=reason)
+            self._queue_response_cleanup(token)
+        gb_token = self._goodbye_token
+        self._goodbye_token = None
+        if gb_token is not None:
+            gb_token.cancel(reason=reason)
+            self._queue_response_cleanup(gb_token)
+        self.set_tts_session_active(False)
         if self._vad_pipeline is not None:
             self._vad_pipeline.close()
         self._cancel_inflight_stt_tokens(reason)
@@ -1681,7 +2036,6 @@ class StreamingSession:
         to_cancel = [t for t in list(self._tasks) if t is not current and not t.done()]
         for task in to_cancel:
             task.cancel()
-        self._tasks.clear()
 
         self.uplink_queue.clear()
         self.downlink_queue.clear()
@@ -1690,45 +2044,46 @@ class StreamingSession:
         self._downlink_idle.set()
         self.registry.unregister_nowait(self.session_id, self)
 
-        with anyio.CancelScope(shield=True):
-            try:
-                if token is not None:
-                    await token.run_cleanups()
+        try:
+            with anyio.move_on_after(1.5, shield=True):
+                await self._run_pending_response_cleanups(timeout_per_token=0.5)
                 await self._run_pending_stt_cleanups()
                 if to_cancel:
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.gather(*to_cancel, return_exceptions=True),
-                            timeout=1.0,
-                        )
-                    except asyncio.TimeoutError:
-                        pass
-            finally:
-                self._bind_log_context()
-                logger.info(
-                    "Streaming session closed",
-                    extra={
-                        "event": "ws.session_closed",
-                        "data": {
-                            "reason": reason,
-                            "uplink_frames_received": self.uplink_frames_received,
-                            "uplink_bytes_received": self.uplink_bytes_received,
-                            "dropped_seq_gaps": self.uplink_seq.dropped_count,
-                            "out_of_order_dropped": self.uplink_seq.out_of_order_count,
-                            "uplink_backpressure_dropped": self.uplink_queue.dropped_backpressure_count,
-                            "downlink_stale_dropped": self.downlink_queue.stale_dropped_count,
-                            "downlink_overflow_dropped": self.downlink_queue.overflow_dropped_count,
-                            "cancellations_count": self.cancellations_count,
-                            "turns_seen": self.turns_seen,
-                            "vad_windows_processed": (
-                                self._vad_pipeline.windows_processed
-                                if self._vad_pipeline is not None
-                                else 0
-                            ),
-                        },
+                    done, _ = await asyncio.wait(to_cancel, timeout=1.0)
+                    for task in done:
+                        if not task.cancelled():
+                            _ = task.exception()
+            for task in to_cancel:
+                if task.done():
+                    self._tasks.discard(task)
+            if current is not None and current.done():
+                self._tasks.discard(current)
+        finally:
+            self._bind_log_context()
+            logger.info(
+                "Streaming session closed",
+                extra={
+                    "event": "ws.session_closed",
+                    "data": {
+                        "reason": reason,
+                        "uplink_frames_received": self.uplink_frames_received,
+                        "uplink_bytes_received": self.uplink_bytes_received,
+                        "dropped_seq_gaps": self.uplink_seq.dropped_count,
+                        "out_of_order_dropped": self.uplink_seq.out_of_order_count,
+                        "uplink_backpressure_dropped": self.uplink_queue.dropped_backpressure_count,
+                        "downlink_stale_dropped": self.downlink_queue.stale_dropped_count,
+                        "downlink_overflow_dropped": self.downlink_queue.overflow_dropped_count,
+                        "cancellations_count": self.cancellations_count,
+                        "turns_seen": self.turns_seen,
+                        "vad_windows_processed": (
+                            self._vad_pipeline.windows_processed
+                            if self._vad_pipeline is not None
+                            else 0
+                        ),
                     },
-                )
-                clear_request_context()
+                },
+            )
+            clear_request_context()
 
 
 class StreamingSessionManager:
@@ -1740,6 +2095,7 @@ class StreamingSessionManager:
         session_store: RedisSessionStore,
         registry: ActiveStreamRegistry,
         stt_router: Optional[STTProviderRouter] = None,
+        tts_router: Optional[TTSProviderRouter] = None,
         on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
         response_coordinator: Optional[Any] = None,
         vad_engine: Optional[VADEngine] = None,
@@ -1753,10 +2109,12 @@ class StreamingSessionManager:
         cancel_rate_limit_max: int = 10,
         cancel_rate_limit_window_seconds: float = 5.0,
         default_response_mode: str = "llm_stream",
+        tts_backpressure_timeout_seconds: float = 3.0,
     ) -> None:
         self._session_store = session_store
         self._registry = registry
         self._stt_router = stt_router
+        self._tts_router = tts_router
         self._on_final_transcript = on_final_transcript
         self._response_coordinator = response_coordinator
         self._vad_engine = vad_engine
@@ -1770,6 +2128,7 @@ class StreamingSessionManager:
         self._cancel_rate_limit_max = cancel_rate_limit_max
         self._cancel_rate_limit_window_seconds = cancel_rate_limit_window_seconds
         self._default_response_mode = default_response_mode
+        self._tts_backpressure_timeout_seconds = tts_backpressure_timeout_seconds
 
     def create_session(
         self,
@@ -1785,6 +2144,7 @@ class StreamingSessionManager:
             session_store=self._session_store,
             registry=self._registry,
             stt_router=self._stt_router,
+            tts_router=self._tts_router,
             on_final_transcript=(
                 self._on_final_transcript if on_final_transcript is None else on_final_transcript
             ),
@@ -1800,6 +2160,7 @@ class StreamingSessionManager:
             cancel_rate_limit_max=self._cancel_rate_limit_max,
             cancel_rate_limit_window_seconds=self._cancel_rate_limit_window_seconds,
             default_response_mode=self._default_response_mode,
+            tts_backpressure_timeout_seconds=self._tts_backpressure_timeout_seconds,
             start_uplink_consumer=start_uplink_consumer,
         )
 

@@ -1,9 +1,12 @@
-"""Response lifecycle coordinator bridging STT handoffs to grounded LLM streaming over WS."""
+"""Response lifecycle coordinator bridging STT handoffs to grounded LLM and streaming TTS."""
 
 import asyncio
+from dataclasses import dataclass
 import logging
 import time
 from typing import TYPE_CHECKING, Any, Optional
+
+import anyio
 
 from app.core.config import Settings
 from app.core.logging import set_stream_context
@@ -18,8 +21,22 @@ from app.services.streaming.llm.grounding import (
     GroundingPolicyEvaluator,
     StreamOutputSanitizer,
 )
-from app.services.streaming.protocol import WS_CLOSE_NORMAL
+from app.services.streaming.protocol import (
+    FLAG_EOS,
+    WS_CLOSE_NORMAL,
+    ProtocolValidationError,
+)
 from app.services.streaming.stt.events import STTTranscriptHandoff
+from app.services.streaming.tts.audio_framer import FramedAudioChunk, PCM16AudioFramer
+from app.services.streaming.tts.base import TTSSessionConfig
+from app.services.streaming.tts.clause_buffer import SentenceClauseBuffer
+from app.services.streaming.tts.events import (
+    TTSAlignmentEvent,
+    TTSAudioChunkEvent,
+    TTSErrorEvent,
+    TTSSessionEndEvent,
+)
+from app.services.streaming.tts.router import TTSRouteDecision
 
 if TYPE_CHECKING:
     from app.services.streaming.session_manager import StreamingSession
@@ -27,16 +44,106 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _UNCLEAR_AUDIO_PROMPT = "I didn't catch that clearly. Could you please repeat?"
+_CLAUSE_QUEUE_MAXSIZE = 16
+
+
+@dataclass
+class _TTSTurnState:
+    """Mutable turn-scoped TTS telemetry and child-token state shared by feeder/receiver."""
+
+    tts_token: TurnCancellationToken
+    tts_audio_started: bool = False
+    tts_start_failed: bool = False
+    clauses_sent_to_provider: int = 0
+    chunks_sent: int = 0
+    total_bytes: int = 0
+    ttfb_ms: Optional[float] = None
+    audio_duration_ms: Optional[float] = None
+    tts_fallback_reason: Optional[str] = None
+    text_truncated: bool = False
+
+
+async def _put_clause_or_stop(
+    clause_queue: asyncio.Queue[Optional[str]],
+    item: Optional[str],
+    *,
+    tts_stopped_event: asyncio.Event,
+    cancel_event: asyncio.Event,
+) -> bool:
+    """Enqueue a clause without deadlocking if TTS exits early or the turn cancels (`M24-H8`)."""
+    if tts_stopped_event.is_set() or cancel_event.is_set():
+        return False
+    if clause_queue.full() is False:
+        try:
+            clause_queue.put_nowait(item)
+            return True
+        except asyncio.QueueFull:
+            pass
+
+    put_task = asyncio.create_task(clause_queue.put(item))
+    stop_task = asyncio.create_task(tts_stopped_event.wait())
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {put_task, stop_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if put_task in done:
+            put_task.result()
+            return True
+        return False
+    finally:
+        for task in (put_task, stop_task, cancel_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(put_task, stop_task, cancel_task, return_exceptions=True)
+
+
+async def _get_clause_or_stop(
+    clause_queue: asyncio.Queue[Optional[str]],
+    *,
+    cancel_event: asyncio.Event,
+    deadline: Optional[float],
+) -> tuple[bool, Optional[str], str]:
+    """Read next clause or return `(False, None, reason)` on cancel or deadline."""
+    if cancel_event.is_set():
+        return False, None, "cancelled"
+    if not clause_queue.empty():
+        return True, clause_queue.get_nowait(), "ok"
+    timeout: Optional[float] = None
+    if deadline is not None:
+        timeout = deadline - time.perf_counter()
+        if timeout <= 0:
+            return False, None, "tts_stream_timeout"
+
+    get_task = asyncio.create_task(clause_queue.get())
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {get_task, cancel_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            return False, None, "tts_stream_timeout"
+        if cancel_task in done and cancel_event.is_set():
+            return False, None, "cancelled"
+        return True, get_task.result(), "ok"
+    finally:
+        for task in (get_task, cancel_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(get_task, cancel_task, return_exceptions=True)
 
 
 class StreamingResponseCoordinator:
-    """Coordinates split-lock orchestration, Tier 1/2 grounding, and ordered WS text streaming."""
+    """Coordinates split-lock orchestration, Tier 1/2 grounding, LLM streaming, and TTS."""
 
     def __init__(
         self,
         *,
         orchestrator: OrchestratorGraph,
-        llm_provider: StreamingLLMProvider,
+        llm_provider: Optional[StreamingLLMProvider] = None,
         settings: Settings,
         policy_evaluator: Optional[GroundingPolicyEvaluator] = None,
         context_builder: Optional[GroundingContextBuilder] = None,
@@ -51,17 +158,514 @@ class StreamingResponseCoordinator:
 
     @property
     def is_llm_streaming_ready(self) -> bool:
-        return bool(self._settings.streaming_llm_enabled and self._llm_provider.is_configured)
+        return bool(
+            self._settings.streaming_llm_enabled
+            and self._llm_provider is not None
+            and self._llm_provider.is_configured
+        )
 
     @property
     def model_name(self) -> Optional[str]:
-        return self._llm_provider.model_name if self.is_llm_streaming_ready else None
+        return (
+            self._llm_provider.model_name
+            if self._llm_provider is not None and self.is_llm_streaming_ready
+            else None
+        )
 
     def _is_active(self, session: "StreamingSession", token: TurnCancellationToken) -> bool:
         return not token.is_cancelled and session.state not in (
             StreamLifecycleState.ENDED,
             StreamLifecycleState.CLOSED,
         )
+
+    def _make_clause_buffer(self) -> SentenceClauseBuffer:
+        return SentenceClauseBuffer(
+            first_clause_min_chars=self._settings.tts_first_clause_min_chars,
+            subsequent_clause_min_chars=self._settings.tts_subsequent_clause_min_chars,
+            min_sentence_chars=self._settings.tts_min_sentence_chars,
+            max_clause_chars=self._settings.tts_max_clause_chars,
+            max_total_chars=self._settings.tts_max_total_chars,
+        )
+
+    def _emit_tts_audio_end(
+        self,
+        *,
+        session: "StreamingSession",
+        route: TTSRouteDecision,
+        parent_token: TurnCancellationToken,
+        state: _TTSTurnState,
+        turn_id: str,
+        response_id: str,
+        started_at: float,
+    ) -> None:
+        """Emit authoritative `tts.audio_end` on parent token (never after external cancel)."""
+        if not self._is_active(session, parent_token) or state.tts_start_failed:
+            return
+        if state.tts_fallback_reason is not None:
+            tts_fallback = True
+            finish_reason = "truncated" if state.chunks_sent > 0 else "fallback"
+        elif state.text_truncated:
+            tts_fallback = False
+            finish_reason = "truncated"
+        else:
+            tts_fallback = False
+            finish_reason = "completed"
+
+        payload: dict[str, Any] = {
+            "provider": route.provider_name,
+            "codec": route.codec_name if state.tts_audio_started else None,
+            "total_bytes": state.total_bytes,
+            "chunks_sent": state.chunks_sent,
+            "ttfb_ms": state.ttfb_ms,
+            "total_ms": round((time.perf_counter() - started_at) * 1000.0, 2),
+            "tts_fallback": tts_fallback,
+            "finish_reason": finish_reason,
+        }
+        if state.audio_duration_ms is not None:
+            payload["audio_duration_ms"] = state.audio_duration_ms
+        if state.tts_fallback_reason is not None:
+            payload["fallback_reason"] = state.tts_fallback_reason
+
+        session.send_control_event(
+            "tts.audio_end",
+            payload,
+            turn_id=turn_id,
+            response_id=response_id,
+            generation_id=parent_token.generation_id,
+            fenced=False,
+            cancel_token=parent_token,
+        )
+
+    def _emit_alignment_safely(
+        self,
+        *,
+        session: "StreamingSession",
+        event: TTSAlignmentEvent,
+        chunk_index: int,
+        turn_id: str,
+        response_id: str,
+        tts_token: TurnCancellationToken,
+    ) -> None:
+        """Validate alignment arrays and drop oversized frames gracefully (`M24-L3`)."""
+        if not event.chars:
+            return
+        if not (len(event.chars) == len(event.start_times_ms) == len(event.durations_ms)):
+            return
+        if any(
+            isinstance(v, bool) or not isinstance(v, int) or v < 0
+            for v in (*event.start_times_ms, *event.durations_ms)
+        ):
+            return
+        payload = {
+            "chars": list(event.chars),
+            "start_times_ms": list(event.start_times_ms),
+            "durations_ms": list(event.durations_ms),
+            "chunk_index": chunk_index,
+            "normalized": event.normalized,
+            "offset_chars": event.offset_chars,
+        }
+        try:
+            session.send_control_event(
+                "tts.alignment",
+                payload,
+                turn_id=turn_id,
+                response_id=response_id,
+                generation_id=tts_token.generation_id,
+                fenced=True,
+                cancel_token=tts_token,
+            )
+        except ProtocolValidationError:
+            logger.debug(
+                "Dropped oversized tts.alignment frame",
+                extra={"event": "tts.alignment_dropped", "data": {"chunk_index": chunk_index}},
+            )
+
+    async def _run_tts_consumer(
+        self,
+        *,
+        session: "StreamingSession",
+        route: TTSRouteDecision,
+        clause_queue: asyncio.Queue[Optional[str]],
+        tts_stopped_event: asyncio.Event,
+        parent_token: TurnCancellationToken,
+        state: _TTSTurnState,
+        turn_id: str,
+        response_id: str,
+        source_mode: str,
+        started_at: float,
+        language: Optional[str] = None,
+        deadline: Optional[float] = None,
+        emit_end_event: bool = True,
+    ) -> None:
+        """Consume clauses -> provider WS -> PCM16AudioFramer -> cooperative 0x02 downlink."""
+        tts_token = state.tts_token
+        if not self._is_active(session, tts_token):
+            tts_stopped_event.set()
+            parent_token.detach_child(tts_token)
+            return
+
+        # Lazy TTS connect (§17): wait for the first non-empty clause before opening a socket.
+        first_clause: Optional[str] = None
+        while self._is_active(session, tts_token):
+            ok, candidate, reason = await _get_clause_or_stop(
+                clause_queue,
+                cancel_event=tts_token.cancel_event,
+                deadline=deadline,
+            )
+            if not ok:
+                if reason == "tts_stream_timeout" and state.tts_fallback_reason is None:
+                    state.tts_fallback_reason = "tts_stream_timeout"
+                    tts_token.cancel("tts_stream_timeout")
+                tts_stopped_event.set()
+                parent_token.detach_child(tts_token)
+                if emit_end_event:
+                    self._emit_tts_audio_end(
+                        session=session,
+                        route=route,
+                        parent_token=parent_token,
+                        state=state,
+                        turn_id=turn_id,
+                        response_id=response_id,
+                        started_at=started_at,
+                    )
+                return
+            if candidate is None:
+                if emit_end_event and state.tts_fallback_reason is None:
+                    state.tts_fallback_reason = "tts_empty_audio"
+                tts_stopped_event.set()
+                parent_token.detach_child(tts_token)
+                if emit_end_event:
+                    self._emit_tts_audio_end(
+                        session=session,
+                        route=route,
+                        parent_token=parent_token,
+                        state=state,
+                        turn_id=turn_id,
+                        response_id=response_id,
+                        started_at=started_at,
+                    )
+                return
+            if candidate.strip():
+                first_clause = candidate
+                break
+
+        if first_clause is None or not self._is_active(session, tts_token):
+            tts_stopped_event.set()
+            parent_token.detach_child(tts_token)
+            return
+
+        tts_started = time.perf_counter()
+        cfg = TTSSessionConfig(
+            session_id=session.session_id,
+            turn_id=turn_id,
+            response_id=response_id,
+            generation_id=parent_token.generation_id,
+            voice_id=route.voice_id,
+            language=(language or "en").strip() or "en",
+            codec=route.codec,
+            sample_rate=route.sample_rate,
+            emit_alignment=route.emit_alignment,
+        )
+        tts_session = route.provider.create_session(cfg, cancel_token=tts_token)
+        framer = PCM16AudioFramer(
+            codec=route.codec,
+            sample_rate=route.sample_rate,
+            chunk_ms=self._settings.tts_downlink_chunk_ms,
+            max_payload_bytes=session.max_binary_payload_bytes,
+        )
+        session.set_tts_session_active(True, owner=tts_token)
+        sender_task: Optional[asyncio.Task[None]] = None
+
+        async def _emit_framed(framed: FramedAudioChunk) -> bool:
+            if not self._is_active(session, tts_token):
+                return False
+            if not state.tts_audio_started:
+                start_ok = session.send_control_event(
+                    "tts.audio_start",
+                    {
+                        "provider": route.provider_name,
+                        "model": route.capabilities.model_name,
+                        "codec": route.codec_name,
+                        "sample_rate": route.sample_rate,
+                        "channels": 1,
+                        "voice_id": route.voice_id,
+                        "alignment_enabled": route.emit_alignment,
+                        "source_mode": source_mode,
+                    },
+                    turn_id=turn_id,
+                    response_id=response_id,
+                    generation_id=tts_token.generation_id,
+                    fenced=False,
+                    cancel_token=tts_token,
+                )
+                if not start_ok:
+                    state.tts_start_failed = True
+                    state.tts_fallback_reason = "tts_audio_start_rejected"
+                    tts_token.cancel("tts_audio_start_rejected")
+                    return False
+                state.tts_audio_started = True
+
+            timeout_s = self._settings.tts_backpressure_timeout_seconds
+            if deadline is not None:
+                rem = deadline - time.perf_counter()
+                if rem <= 0:
+                    state.tts_fallback_reason = "tts_stream_timeout"
+                    tts_token.cancel("tts_stream_timeout")
+                    return False
+                timeout_s = min(timeout_s, rem)
+
+            ok, reason = await session.send_audio_chunk_paced(
+                codec=route.codec,
+                payload=framed.payload,
+                generation_id=tts_token.generation_id,
+                flags=framed.flags,
+                cancel_token=tts_token,
+                timeout_seconds=timeout_s,
+            )
+            if not ok:
+                if reason == "backpressure_timeout":
+                    state.tts_fallback_reason = "tts_downlink_backpressure"
+                elif not parent_token.is_cancelled and state.tts_fallback_reason is None:
+                    state.tts_fallback_reason = (
+                        "tts_stream_timeout" if deadline is not None and time.perf_counter() >= deadline else reason
+                    )
+                tts_token.cancel(state.tts_fallback_reason or reason)
+                return False
+
+            if state.chunks_sent == 0:
+                state.ttfb_ms = round((time.perf_counter() - tts_started) * 1000.0, 2)
+                if self._is_active(session, tts_token):
+                    session.state = StreamLifecycleState.SPEAKING
+            state.chunks_sent += 1
+            state.total_bytes += len(framed.payload)
+            state.audio_duration_ms = framer.audio_duration_ms
+            return True
+
+        async def _clause_sender(initial_clause: str) -> None:
+            try:
+                if not self._is_active(session, tts_token):
+                    return
+                state.clauses_sent_to_provider += 1
+                await tts_session.send_text(initial_clause, flush=True)
+                while self._is_active(session, tts_token):
+                    ok, clause, reason = await _get_clause_or_stop(
+                        clause_queue,
+                        cancel_event=tts_token.cancel_event,
+                        deadline=deadline,
+                    )
+                    if not ok:
+                        if reason == "tts_stream_timeout" and state.tts_fallback_reason is None:
+                            state.tts_fallback_reason = "tts_stream_timeout"
+                            tts_token.cancel("tts_stream_timeout")
+                        return
+                    if clause is None:
+                        await tts_session.finish_input()
+                        return
+                    if not clause.strip():
+                        continue
+                    state.clauses_sent_to_provider += 1
+                    await tts_session.send_text(clause, flush=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if state.tts_fallback_reason is None and not parent_token.is_cancelled:
+                    state.tts_fallback_reason = "tts_upstream_error"
+                logger.warning(
+                    "Streaming TTS clause sender failed; falling back to text",
+                    extra={
+                        "event": "tts.sender_fallback",
+                        "data": {
+                            "provider": route.provider_name,
+                            "error_type": type(exc).__name__,
+                        },
+                    },
+                )
+                tts_token.cancel("tts_upstream_error")
+
+        try:
+            if deadline is not None:
+                rem = max(0.0, deadline - time.perf_counter())
+                if rem <= 0:
+                    state.tts_fallback_reason = "tts_stream_timeout"
+                    return
+                await asyncio.wait_for(tts_session.start(), timeout=rem)
+            else:
+                await tts_session.start()
+
+            if not self._is_active(session, tts_token):
+                return
+
+            sender_task = session.spawn_tracked_task(
+                _clause_sender(first_clause),
+                name=f"tts-send-{session.session_id}-{response_id}",
+            )
+            last_chunk_idx = 0
+            ev_iter = tts_session.events()
+            try:
+                async for ev in ev_iter:
+                    if not self._is_active(session, tts_token):
+                        break
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        state.tts_fallback_reason = "tts_stream_timeout"
+                        tts_token.cancel("tts_stream_timeout")
+                        break
+                    if isinstance(ev, TTSErrorEvent):
+                        state.tts_fallback_reason = ev.code
+                        tts_token.cancel(ev.code)
+                        break
+                    if isinstance(ev, TTSAudioChunkEvent):
+                        for framed in framer.feed(ev.audio_bytes):
+                            last_chunk_idx = framed.chunk_index
+                            if not await _emit_framed(framed):
+                                break
+                        if not self._is_active(session, tts_token):
+                            break
+                    elif isinstance(ev, TTSAlignmentEvent):
+                        if route.emit_alignment and state.tts_audio_started:
+                            self._emit_alignment_safely(
+                                session=session,
+                                event=ev,
+                                chunk_index=last_chunk_idx,
+                                turn_id=turn_id,
+                                response_id=response_id,
+                                tts_token=tts_token,
+                            )
+                    elif isinstance(ev, TTSSessionEndEvent):
+                        for framed in framer.flush_final():
+                            if not await _emit_framed(framed):
+                                break
+                        break
+            finally:
+                await ev_iter.aclose()
+
+            if (
+                state.tts_fallback_reason is None
+                and self._is_active(session, tts_token)
+            ):
+                if state.chunks_sent == 0:
+                    state.tts_fallback_reason = "tts_empty_audio"
+                else:
+                    eos_timeout = self._settings.tts_backpressure_timeout_seconds
+                    if deadline is not None:
+                        eos_timeout = max(0.0, min(eos_timeout, deadline - time.perf_counter()))
+                    if eos_timeout <= 0:
+                        state.tts_fallback_reason = "tts_stream_timeout"
+                    else:
+                        eos_ok, eos_reason = await session.send_audio_chunk_paced(
+                            codec=route.codec,
+                            payload=b"",
+                            generation_id=tts_token.generation_id,
+                            flags=FLAG_EOS,
+                            cancel_token=tts_token,
+                            timeout_seconds=eos_timeout,
+                        )
+                        if (
+                            not eos_ok
+                            and self._is_active(session, parent_token)
+                            and state.tts_fallback_reason is None
+                        ):
+                            if eos_reason == "backpressure_timeout":
+                                state.tts_fallback_reason = "tts_downlink_backpressure"
+                            elif deadline is not None and time.perf_counter() >= deadline:
+                                state.tts_fallback_reason = "tts_stream_timeout"
+                            else:
+                                state.tts_fallback_reason = eos_reason
+        except asyncio.TimeoutError:
+            if state.tts_fallback_reason is None and not parent_token.is_cancelled:
+                state.tts_fallback_reason = "tts_stream_timeout"
+            tts_token.cancel("tts_stream_timeout")
+        except asyncio.CancelledError:
+            if not parent_token.is_cancelled and not tts_token.is_cancelled and state.tts_fallback_reason is None:
+                raise
+        except Exception as exc:
+            if state.tts_fallback_reason is None and not parent_token.is_cancelled:
+                state.tts_fallback_reason = "tts_upstream_error"
+            logger.warning(
+                "Streaming TTS consumer failed; falling back to text",
+                extra={
+                    "event": "tts.consumer_fallback",
+                    "data": {
+                        "provider": route.provider_name,
+                        "error_type": type(exc).__name__,
+                        "chunks_sent": state.chunks_sent,
+                    },
+                },
+            )
+            tts_token.cancel("tts_upstream_error")
+        finally:
+            tts_stopped_event.set()
+            if sender_task is not None and not sender_task.done():
+                sender_task.cancel()
+                with anyio.move_on_after(0.5, shield=True):
+                    await asyncio.gather(sender_task, return_exceptions=True)
+            with anyio.move_on_after(1.0, shield=True):
+                try:
+                    if tts_token.is_cancelled:
+                        await tts_session.cancel(tts_token.reason or "cancelled")
+                    else:
+                        await tts_session.close()
+                except Exception:
+                    pass
+            session.set_tts_session_active(False, owner=tts_token)
+            parent_token.detach_child(tts_token)
+
+        if emit_end_event:
+            self._emit_tts_audio_end(
+                session=session,
+                route=route,
+                parent_token=parent_token,
+                state=state,
+                turn_id=turn_id,
+                response_id=response_id,
+                started_at=started_at,
+            )
+
+    async def _synthesize_deterministic_tts(
+        self,
+        *,
+        session: "StreamingSession",
+        route: TTSRouteDecision,
+        text: str,
+        parent_token: TurnCancellationToken,
+        turn_id: str,
+        response_id: str,
+        started_at: float,
+        language: Optional[str] = None,
+        deadline: Optional[float] = None,
+    ) -> _TTSTurnState:
+        """Synthesize a complete deterministic text string incrementally via SentenceClauseBuffer."""
+        buf = self._make_clause_buffer()
+        clauses = buf.feed(text)
+        clauses.extend(buf.flush_final())
+
+        state = _TTSTurnState(
+            tts_token=parent_token.create_child(),
+            text_truncated=buf.truncated,
+        )
+        clause_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(
+            maxsize=max(_CLAUSE_QUEUE_MAXSIZE, len(clauses) + 2)
+        )
+        for clause in clauses:
+            clause_queue.put_nowait(clause)
+        clause_queue.put_nowait(None)
+        tts_stopped_event = asyncio.Event()
+
+        await self._run_tts_consumer(
+            session=session,
+            route=route,
+            clause_queue=clause_queue,
+            tts_stopped_event=tts_stopped_event,
+            parent_token=parent_token,
+            state=state,
+            turn_id=turn_id,
+            response_id=response_id,
+            source_mode="deterministic",
+            started_at=started_at,
+            language=language,
+            deadline=deadline,
+            emit_end_event=True,
+        )
+        return state
 
     async def handle_transcript_handoff(
         self,
@@ -71,7 +675,7 @@ class StreamingResponseCoordinator:
         response_id: str,
         token: TurnCancellationToken,
     ) -> None:
-        """Process one finalized STT handoff into ordered v2.0 WS response events."""
+        """Process one finalized STT handoff into ordered v2.0 WS text and optional TTS events."""
         set_stream_context(
             session_id=session.session_id,
             turn_id=handoff.turn_id,
@@ -81,6 +685,12 @@ class StreamingResponseCoordinator:
         started = time.perf_counter()
         if not self._is_active(session, token):
             return
+
+        # Snapshot TTS route at turn start so mid-turn session.config applies to Turn N+1 (M24-L8).
+        tts_route = session.active_tts_route
+        tts_enabled = bool(
+            tts_route is not None and tts_route.capabilities.supports_streaming_output
+        )
 
         # Invalid/empty STT: deterministic Tier 1 unclear_audio prompt (no LLM/orchestrator call).
         if not handoff.is_valid:
@@ -129,6 +739,17 @@ class StreamingResponseCoordinator:
                     fenced=False,
                     cancel_token=token,
                 )
+                if tts_enabled and tts_route is not None:
+                    await self._synthesize_deterministic_tts(
+                        session=session,
+                        route=tts_route,
+                        text=_UNCLEAR_AUDIO_PROMPT,
+                        parent_token=token,
+                        turn_id=handoff.turn_id,
+                        response_id=response_id,
+                        started_at=started,
+                        language=handoff.language,
+                    )
             return
 
         # Phase 1 + Phase 2 split-lock commit (uses internal raw_text for spoken mobile OTP auth).
@@ -194,11 +815,12 @@ class StreamingResponseCoordinator:
         result = outcome.result
         session.mark_turn_counted(handoff.turn_id)
 
+        provider_configured = self._llm_provider is not None and self._llm_provider.is_configured
         decision = self._policy_evaluator.evaluate(
             session.response_mode,  # type: ignore[arg-type]
             outcome,
             streaming_llm_enabled=self._settings.streaming_llm_enabled,
-            provider_configured=self._llm_provider.is_configured,
+            provider_configured=provider_configured,
         )
 
         effective_mode = decision.effective_mode
@@ -230,9 +852,6 @@ class StreamingResponseCoordinator:
         if result.error is not None:
             agent_payload["error"] = result.error.model_dump()
 
-        # Priority lifecycle frames use fenced=False + cancel_token=token so downlink backpressure
-        # evicts older fenced tokens instead of dropping headers/terminals while cancellation still
-        # suppresses stale frames cleanly (H1).
         session.send_control_event(
             "turn.agent_result",
             agent_payload,
@@ -243,7 +862,7 @@ class StreamingResponseCoordinator:
             cancel_token=token,
         )
 
-        if effective_mode == "deterministic" or grounded_req is None:
+        if effective_mode == "deterministic" or grounded_req is None or self._llm_provider is None:
             start_ok = session.send_control_event(
                 "llm.response_start",
                 {"mode": "deterministic", "model": None},
@@ -273,14 +892,49 @@ class StreamingResponseCoordinator:
                     cancel_token=token,
                 )
             if result.session_ended:
-                # Lock out new_turn supersession while draining goodbye frames (M3).
+                # Split lockout from token detachment and share one deadline (M24-H7).
                 session.begin_goodbye_drain(token)
-                await session.drain_downlink(timeout=0.5)
-                if session.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+                goodbye_deadline = (
+                    time.perf_counter() + self._settings.tts_goodbye_drain_timeout_seconds
+                )
+                if start_ok and tts_enabled and tts_route is not None and self._is_active(session, token):
+                    await self._synthesize_deterministic_tts(
+                        session=session,
+                        route=tts_route,
+                        text=result.response_text,
+                        parent_token=token,
+                        turn_id=handoff.turn_id,
+                        response_id=response_id,
+                        started_at=started,
+                        language=handoff.language,
+                        deadline=goodbye_deadline,
+                    )
+                if self._is_active(session, token):
+                    drain_timeout = (
+                        max(0.0, goodbye_deadline - time.perf_counter())
+                        if tts_enabled
+                        else 0.5
+                    )
+                    await session.drain_downlink(timeout=drain_timeout)
+                if (
+                    not token.is_cancelled
+                    and session.state not in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
+                ):
                     session.request_close(WS_CLOSE_NORMAL, "goodbye", emit_ended=True)
+            elif start_ok and tts_enabled and tts_route is not None:
+                await self._synthesize_deterministic_tts(
+                    session=session,
+                    route=tts_route,
+                    text=result.response_text,
+                    parent_token=token,
+                    turn_id=handoff.turn_id,
+                    response_id=response_id,
+                    started_at=started,
+                    language=handoff.language,
+                )
             return
 
-        # Tier 2 — Grounded token streaming
+        # Tier 2 — Grounded token streaming (optionally overlapped with dual-task streaming TTS)
         stream_started = time.perf_counter()
         start_ok = session.send_control_event(
             "llm.response_start",
@@ -305,11 +959,87 @@ class StreamingResponseCoordinator:
         finish_reason: Optional[str] = None
         stream_fallback_reason: Optional[str] = None
 
+        clause_buffer: Optional[SentenceClauseBuffer] = None
+        clause_queue: Optional[asyncio.Queue[Optional[str]]] = None
+        tts_stopped_event: Optional[asyncio.Event] = None
+        tts_state: Optional[_TTSTurnState] = None
+        tts_consumer_task: Optional[asyncio.Task[None]] = None
+        buffer_deadline: Optional[float] = None
+        max_delay_s = self._settings.tts_buffer_max_delay_ms / 1000.0
+
+        if tts_enabled and tts_route is not None:
+            clause_buffer = self._make_clause_buffer()
+            clause_queue = asyncio.Queue(maxsize=_CLAUSE_QUEUE_MAXSIZE)
+            tts_stopped_event = asyncio.Event()
+            tts_state = _TTSTurnState(tts_token=token.create_child())
+            tts_consumer_task = session.spawn_tracked_task(
+                self._run_tts_consumer(
+                    session=session,
+                    route=tts_route,
+                    clause_queue=clause_queue,
+                    tts_stopped_event=tts_stopped_event,
+                    parent_token=token,
+                    state=tts_state,
+                    turn_id=handoff.turn_id,
+                    response_id=response_id,
+                    source_mode="llm_stream",
+                    started_at=started,
+                    language=handoff.language,
+                    emit_end_event=False,
+                ),
+                name=f"tts-recv-{session.session_id}-{response_id}",
+            )
+            tts_state.tts_token.attach_task(tts_consumer_task)
+
         provider_gen = self._llm_provider.stream_response(grounded_req, cancel_token=token)
+        next_chunk_task: Optional[asyncio.Task[Any]] = None
+        cancel_wait_task: Optional[asyncio.Task[Any]] = None
+        handoff_cancelled = False
         try:
-            async for chunk in provider_gen:
+            cancel_wait_task = asyncio.create_task(token.cancel_event.wait())
+            while self._is_active(session, token):
+                if next_chunk_task is None:
+                    next_chunk_task = asyncio.create_task(provider_gen.__anext__())
+
+                wait_timeout: Optional[float] = None
+                if buffer_deadline is not None:
+                    wait_timeout = max(0.0, buffer_deadline - time.perf_counter())
+
+                done, _ = await asyncio.wait(
+                    {next_chunk_task, cancel_wait_task},
+                    timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    # Non-resetting stall timer fired: flush partial clause without cancelling SSE.
+                    if (
+                        clause_buffer is not None
+                        and clause_queue is not None
+                        and tts_stopped_event is not None
+                    ):
+                        partial = clause_buffer.flush_pending_on_timeout()
+                        buffer_deadline = None
+                        if partial:
+                            await _put_clause_or_stop(
+                                clause_queue,
+                                partial,
+                                tts_stopped_event=tts_stopped_event,
+                                cancel_event=token.cancel_event,
+                            )
+                    continue
+
+                if cancel_wait_task in done and token.is_cancelled:
+                    break
+
+                task_done = next_chunk_task
+                next_chunk_task = None
+                try:
+                    chunk = task_done.result()
+                except StopAsyncIteration:
+                    break
+
                 if not self._is_active(session, token):
-                    return
+                    break
                 if chunk.finish_reason is not None:
                     finish_reason = chunk.finish_reason
                 if not chunk.text:
@@ -330,14 +1060,30 @@ class StreamingResponseCoordinator:
                     )
                     if not enqueued:
                         if not self._is_active(session, token):
-                            return
+                            break
                         stream_fallback_reason = "llm_downlink_backpressure"
                         break
-                    # Record ttft_ms ONLY after the first visible token is successfully enqueued (L2).
                     if ttft_ms is None:
                         ttft_ms = round((time.perf_counter() - stream_started) * 1000.0, 2)
                     accumulated_parts.append(san_res.emit_text)
                     token_index += 1
+                    if (
+                        clause_buffer is not None
+                        and clause_queue is not None
+                        and tts_stopped_event is not None
+                    ):
+                        ready_clauses = clause_buffer.feed(san_res.emit_text)
+                        for clause in ready_clauses:
+                            await _put_clause_or_stop(
+                                clause_queue,
+                                clause,
+                                tts_stopped_event=tts_stopped_event,
+                                cancel_event=token.cancel_event,
+                            )
+                        if clause_buffer.pending_char_count == 0:
+                            buffer_deadline = None
+                        elif buffer_deadline is None:
+                            buffer_deadline = time.perf_counter() + max_delay_s
 
             if stream_fallback_reason is None and self._is_active(session, token):
                 tail_res = sanitizer.flush()
@@ -354,14 +1100,25 @@ class StreamingResponseCoordinator:
                         cancel_token=token,
                     )
                     if not enqueued:
-                        if not self._is_active(session, token):
-                            return
-                        stream_fallback_reason = "llm_downlink_backpressure"
+                        if self._is_active(session, token):
+                            stream_fallback_reason = "llm_downlink_backpressure"
                     else:
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - stream_started) * 1000.0, 2)
                         accumulated_parts.append(tail_res.emit_text)
                         token_index += 1
+                        if (
+                            clause_buffer is not None
+                            and clause_queue is not None
+                            and tts_stopped_event is not None
+                        ):
+                            for clause in clause_buffer.feed(tail_res.emit_text):
+                                await _put_clause_or_stop(
+                                    clause_queue,
+                                    clause,
+                                    tts_stopped_event=tts_stopped_event,
+                                    cancel_event=token.cancel_event,
+                                )
         except StreamingLLMError as exc:
             stream_fallback_reason = exc.code
             logger.warning(
@@ -377,6 +1134,7 @@ class StreamingResponseCoordinator:
                 },
             )
         except asyncio.CancelledError:
+            handoff_cancelled = True
             raise
         except Exception as exc:
             stream_fallback_reason = "llm_provider_error"
@@ -392,6 +1150,12 @@ class StreamingResponseCoordinator:
                 },
             )
         finally:
+            if next_chunk_task is not None and not next_chunk_task.done():
+                next_chunk_task.cancel()
+                await asyncio.gather(next_chunk_task, return_exceptions=True)
+            if cancel_wait_task is not None and not cancel_wait_task.done():
+                cancel_wait_task.cancel()
+                await asyncio.gather(cancel_wait_task, return_exceptions=True)
             try:
                 await provider_gen.aclose()
             except Exception as exc:
@@ -399,6 +1163,17 @@ class StreamingResponseCoordinator:
                     "Failed closing LLM provider generator",
                     extra={"event": "llm.generator_close_error", "data": {"error_type": type(exc).__name__}},
                 )
+            if handoff_cancelled or not self._is_active(session, token):
+                if tts_stopped_event is not None:
+                    tts_stopped_event.set()
+                if tts_state is not None:
+                    tts_state.tts_token.cancel(token.reason or "cancelled")
+                if tts_consumer_task is not None:
+                    if not tts_consumer_task.done():
+                        tts_consumer_task.cancel()
+                    with anyio.move_on_after(0.8, shield=True):
+                        await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                    tts_consumer_task = None
 
         if not self._is_active(session, token):
             return
@@ -407,21 +1182,61 @@ class StreamingResponseCoordinator:
         if stream_fallback_reason is None and not full_text:
             stream_fallback_reason = "llm_empty_output"
 
-        total_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        # Determine Case A vs Case B before emitting llm.response_end (M24-H4, M24-M8).
+        case_a_retry = False
         if stream_fallback_reason is not None:
+            if tts_consumer_task is not None and tts_state is not None and tts_route is not None:
+                if not tts_state.tts_audio_started:
+                    can_retry = (
+                        not tts_state.tts_start_failed
+                        and tts_state.tts_fallback_reason is None
+                    )
+                    # Case A: pre-audio fallback -> poison-discard old TTS session and re-synth if healthy.
+                    tts_state.tts_token.cancel("llm_fallback_pre_audio_poisoned")
+                    await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                    tts_consumer_task = None
+                    case_a_retry = can_retry
+                else:
+                    # Case B: post-audio-start fallback -> purge queued hallucinated 0x02 frames.
+                    if tts_state.tts_fallback_reason is None:
+                        tts_state.tts_fallback_reason = "llm_fallback_after_audio_start"
+                    tts_state.tts_token.cancel("llm_fallback_after_audio_start")
+                    session.purge_stale_downlink()
+                    await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                    tts_consumer_task = None
             end_payload = {
                 "full_text": result.response_text,
                 "ttft_ms": ttft_ms,
-                "total_ms": total_ms,
+                "total_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 "grounded": True,
                 "fallback_used": True,
                 "fallback_reason": stream_fallback_reason,
             }
         else:
+            if (
+                clause_buffer is not None
+                and clause_queue is not None
+                and tts_stopped_event is not None
+                and tts_state is not None
+            ):
+                for tail_clause in clause_buffer.flush_final():
+                    await _put_clause_or_stop(
+                        clause_queue,
+                        tail_clause,
+                        tts_stopped_event=tts_stopped_event,
+                        cancel_event=token.cancel_event,
+                    )
+                tts_state.text_truncated = clause_buffer.truncated
+                await _put_clause_or_stop(
+                    clause_queue,
+                    None,
+                    tts_stopped_event=tts_stopped_event,
+                    cancel_event=token.cancel_event,
+                )
             end_payload = {
                 "full_text": full_text,
                 "ttft_ms": ttft_ms,
-                "total_ms": total_ms,
+                "total_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 "grounded": True,
                 "fallback_used": False,
             }
@@ -437,3 +1252,48 @@ class StreamingResponseCoordinator:
             fenced=False,
             cancel_token=token,
         )
+
+        # Always await TTS completion before returning so _run_response_turn finally stays safe (M24-M1).
+        if case_a_retry and tts_route is not None:
+            await self._synthesize_deterministic_tts(
+                session=session,
+                route=tts_route,
+                text=result.response_text,
+                parent_token=token,
+                turn_id=handoff.turn_id,
+                response_id=response_id,
+                started_at=started,
+                language=handoff.language,
+            )
+        elif tts_consumer_task is not None and tts_state is not None and tts_route is not None:
+            try:
+                await asyncio.gather(tts_consumer_task, return_exceptions=True)
+            except asyncio.CancelledError:
+                if tts_stopped_event is not None:
+                    tts_stopped_event.set()
+                tts_state.tts_token.cancel(token.reason or "cancelled")
+                if not tts_consumer_task.done():
+                    tts_consumer_task.cancel()
+                with anyio.move_on_after(0.8, shield=True):
+                    await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                raise
+            self._emit_tts_audio_end(
+                session=session,
+                route=tts_route,
+                parent_token=token,
+                state=tts_state,
+                turn_id=handoff.turn_id,
+                response_id=response_id,
+                started_at=started,
+            )
+        elif tts_state is not None and tts_route is not None:
+            # Case B already awaited tts_consumer_task and purged stale audio above.
+            self._emit_tts_audio_end(
+                session=session,
+                route=tts_route,
+                parent_token=token,
+                state=tts_state,
+                turn_id=handoff.turn_id,
+                response_id=response_id,
+                started_at=started,
+            )

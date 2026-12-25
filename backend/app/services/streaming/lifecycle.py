@@ -37,6 +37,7 @@ class TurnCancellationToken:
         self.cancelled_at: Optional[float] = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._cleanups: list[Callable[[], Awaitable[None]]] = []
+        self._children: list[TurnCancellationToken] = []
 
     @property
     def is_cancelled(self) -> bool:
@@ -45,6 +46,22 @@ class TurnCancellationToken:
     @property
     def tracked_task_count(self) -> int:
         return len(self._tasks)
+
+    def create_child(self) -> "TurnCancellationToken":
+        """Create a linked child token cancelled automatically when this parent cancels."""
+        child = TurnCancellationToken(generation_id=self.generation_id)
+        if self.is_cancelled:
+            child.cancel(reason=self.reason or "cancelled")
+        else:
+            self._children.append(child)
+        return child
+
+    def detach_child(self, child: "TurnCancellationToken") -> None:
+        """Detach a completed child token from this parent."""
+        try:
+            self._children.remove(child)
+        except ValueError:
+            pass
 
     def register_cleanup(self, callback: Callable[[], Awaitable[None]]) -> None:
         """Register an async cleanup coroutine executed when the token completes/cancels."""
@@ -61,7 +78,7 @@ class TurnCancellationToken:
         task.add_done_callback(self._tasks.discard)
 
     def cancel(self, reason: str = "cancelled") -> bool:
-        """Idempotently mark cancelled and cancel all live attached tasks.
+        """Idempotently mark cancelled, cancel attached tasks, and cascade to child tokens.
 
         Returns True only on the first cancellation call.
         """
@@ -73,12 +90,16 @@ class TurnCancellationToken:
         for task in list(self._tasks):
             if not task.done():
                 task.cancel()
+        for child in list(self._children):
+            child.cancel(reason=reason)
         return True
 
     async def run_cleanups(self) -> None:
-        """Await all registered cleanup hooks safely without masking exceptions."""
+        """Await all registered cleanup hooks (and child cleanups) safely."""
         cleanups = list(self._cleanups)
         self._cleanups.clear()
+        children = list(self._children)
+        self._children.clear()
         for cb in cleanups:
             try:
                 await cb()
@@ -90,6 +111,8 @@ class TurnCancellationToken:
                         "data": {"generation_id": self.generation_id, "error": str(exc)},
                     },
                 )
+        for child in children:
+            await child.run_cleanups()
 
 
 @dataclass(frozen=True)
@@ -167,12 +190,26 @@ class BoundedAudioQueue:
 class BoundedDownlinkQueue:
     """Bounded outbound WS queue enforcing generation fencing and control priority."""
 
-    def __init__(self, maxsize: int = 128) -> None:
+    def __init__(
+        self,
+        maxsize: int = 128,
+        *,
+        audio_high_watermark: Optional[int] = None,
+    ) -> None:
         if maxsize < 1:
             raise ValueError("maxsize must be >= 1")
+        if audio_high_watermark is None:
+            resolved_hw = max(1, maxsize - 16)
+        else:
+            if not (1 <= audio_high_watermark <= maxsize):
+                raise ValueError("audio_high_watermark must satisfy 1 <= watermark <= maxsize")
+            resolved_hw = audio_high_watermark
         self._maxsize = maxsize
+        self._audio_high_watermark = resolved_hw
         self._deque: deque[DownlinkItem] = deque()
         self._not_empty = asyncio.Event()
+        self._has_space = asyncio.Event()
+        self._has_space.set()
         self.stale_dropped_count: int = 0
         self.overflow_dropped_count: int = 0
 
@@ -181,8 +218,18 @@ class BoundedDownlinkQueue:
         return self._maxsize
 
     @property
+    def audio_high_watermark(self) -> int:
+        return self._audio_high_watermark
+
+    @property
     def size(self) -> int:
         return len(self._deque)
+
+    def _sync_space_event(self) -> None:
+        if len(self._deque) < self._audio_high_watermark:
+            self._has_space.set()
+        else:
+            self._has_space.clear()
 
     def enqueue(self, item: DownlinkItem, fence: GenerationFence) -> bool:
         """Enqueue outbound item if allowed by `fence` and active cancel token."""
@@ -223,7 +270,62 @@ class BoundedDownlinkQueue:
 
         self._deque.append(item)
         self._not_empty.set()
+        self._sync_space_event()
         return True
+
+    async def wait_for_space(
+        self,
+        *,
+        fence: GenerationFence,
+        generation_id: int,
+        cancel_token: Optional[TurnCancellationToken] = None,
+        close_event: Optional[asyncio.Event] = None,
+        timeout_seconds: float = 3.0,
+    ) -> tuple[bool, str]:
+        """Cooperatively wait until queue drops below `audio_high_watermark`.
+
+        Reserves headroom for unfenced control frames so normal TTS pacing never evicts chunk 0.
+        Returns `(ok, reason)` where reason is `"ok"`, `"cancelled"`, `"session_closed"`,
+        `"stale_generation"`, or `"backpressure_timeout"`.
+        """
+        deadline = time.perf_counter() + max(0.0, timeout_seconds)
+        while True:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                return False, "cancelled"
+            if close_event is not None and close_event.is_set():
+                return False, "session_closed"
+            if not fence.allows(generation_id):
+                return False, "stale_generation"
+            if len(self._deque) < self._audio_high_watermark:
+                return True, "ok"
+
+            self._has_space.clear()
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return False, "backpressure_timeout"
+
+            wait_tasks: list[asyncio.Task[Any]] = [
+                asyncio.create_task(self._has_space.wait()),
+            ]
+            if cancel_token is not None:
+                wait_tasks.append(asyncio.create_task(cancel_token.cancel_event.wait()))
+            if close_event is not None:
+                wait_tasks.append(asyncio.create_task(close_event.wait()))
+            try:
+                done, pending = await asyncio.wait(
+                    wait_tasks,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                unfinished = [t for t in wait_tasks if not t.done()]
+                for task in unfinished:
+                    task.cancel()
+                if unfinished:
+                    await asyncio.gather(*unfinished, return_exceptions=True)
+
+            if not done:
+                return False, "backpressure_timeout"
 
     async def pop(self) -> DownlinkItem:
         """Wait for and return the next outbound item."""
@@ -233,6 +335,7 @@ class BoundedDownlinkQueue:
         item = self._deque.popleft()
         if not self._deque:
             self._not_empty.clear()
+        self._sync_space_event()
         return item
 
     def purge_stale(self, fence: GenerationFence) -> int:
@@ -250,6 +353,7 @@ class BoundedDownlinkQueue:
         self._deque = kept
         if not self._deque:
             self._not_empty.clear()
+        self._sync_space_event()
         return removed
 
     def clear(self) -> int:
@@ -257,6 +361,7 @@ class BoundedDownlinkQueue:
         count = len(self._deque)
         self._deque.clear()
         self._not_empty.clear()
+        self._sync_space_event()
         return count
 
 
