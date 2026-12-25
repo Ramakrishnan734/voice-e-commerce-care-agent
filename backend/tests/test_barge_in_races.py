@@ -1417,3 +1417,371 @@ async def test_l1_provider_close_force_cancels_hanging_cleanup_tasks() -> None:
     assert et.done() and el._cleanup_tasks == set()
 
 
+@pytest.mark.asyncio
+async def test_m25_g3_m1_run_cleanups_preserves_unstarted_siblings_and_children_on_cancel() -> None:
+    """M25-G3-M1: External cancellation mid-callback preserves unstarted siblings and children."""
+    calls: dict[str, int] = {
+        "cb_done": 0,
+        "cb_blocked": 0,
+        "cb_unstarted": 0,
+        "c1_blocked": 0,
+        "c1_unstarted": 0,
+        "c2_unstarted": 0,
+    }
+    cb_blocked_entered = asyncio.Event()
+    c1_blocked_entered = asyncio.Event()
+    never = asyncio.Event()
+
+    async def _cb_done() -> None:
+        calls["cb_done"] += 1
+
+    async def _cb_blocked() -> None:
+        calls["cb_blocked"] += 1
+        cb_blocked_entered.set()
+        await never.wait()
+
+    async def _cb_unstarted() -> None:
+        calls["cb_unstarted"] += 1
+
+    async def _c1_blocked() -> None:
+        calls["c1_blocked"] += 1
+        c1_blocked_entered.set()
+        await never.wait()
+
+    async def _c1_unstarted() -> None:
+        calls["c1_unstarted"] += 1
+
+    async def _c2_unstarted() -> None:
+        calls["c2_unstarted"] += 1
+
+    parent = TurnCancellationToken(generation_id=1)
+    parent.register_cleanup(_cb_done)
+    parent.register_cleanup(_cb_blocked)
+    parent.register_cleanup(_cb_unstarted)
+    child1 = parent.create_child()
+    child1.register_cleanup(_c1_blocked)
+    child1.register_cleanup(_c1_unstarted)
+    child2 = parent.create_child()
+    child2.register_cleanup(_c2_unstarted)
+
+    assert parent.has_pending_cleanups is True
+
+    # Pass 1: cancel while parent cb_blocked is awaiting.
+    t1 = asyncio.create_task(parent.run_cleanups(per_callback_timeout=5.0))
+    await asyncio.wait_for(cb_blocked_entered.wait(), timeout=1.0)
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+    assert parent.has_pending_cleanups is True
+    assert calls["cb_done"] == 1
+    assert calls["cb_blocked"] == 1
+    assert calls["cb_unstarted"] == 0
+    assert calls["c1_blocked"] == 0
+    assert calls["c1_unstarted"] == 0
+    assert calls["c2_unstarted"] == 0
+
+    # Pass 2: finishes cb_unstarted, cancels while child1 c1_blocked is awaiting.
+    t2 = asyncio.create_task(parent.run_cleanups(per_callback_timeout=5.0))
+    await asyncio.wait_for(c1_blocked_entered.wait(), timeout=1.0)
+    t2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2
+    assert parent.has_pending_cleanups is True
+    assert calls["cb_unstarted"] == 1
+    assert calls["c1_blocked"] == 1
+    assert calls["c1_unstarted"] == 0
+    assert calls["c2_unstarted"] == 0
+
+    # Pass 3: final harvest completes child1 unstarted sibling and child2.
+    await parent.run_cleanups(per_callback_timeout=5.0)
+    assert parent.has_pending_cleanups is False
+    assert calls == {
+        "cb_done": 1,
+        "cb_blocked": 1,
+        "cb_unstarted": 1,
+        "c1_blocked": 1,
+        "c1_unstarted": 1,
+        "c2_unstarted": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_m25_g3_m1_fifo_cap4_eviction_and_disconnect_preserve_sibling_and_child_cleanups() -> None:
+    """M25-G3-M1: Real StreamingSession FIFO cap-4 eviction and disconnect harvest preserve unstarted cleanups."""
+    sid_fifo = "sess-g3-m1-fifo"
+    stream_fifo = StreamingSessionManager(
+        session_store=_FakeStore(sid_fifo),  # type: ignore[arg-type]
+        registry=ActiveStreamRegistry(),
+    ).create_session(session_id=sid_fifo, websocket=_FakeWS())
+    cb1_entered = asyncio.Event()
+    cb2_done = asyncio.Event()
+    child_done = asyncio.Event()
+    release_fillers = asyncio.Event()
+    fifo_counts = {"cb1": 0, "cb2": 0, "child": 0}
+
+    async def _cb1() -> None:
+        fifo_counts["cb1"] += 1
+        cb1_entered.set()
+        await release_fillers.wait()
+
+    async def _cb2() -> None:
+        fifo_counts["cb2"] += 1
+        cb2_done.set()
+
+    async def _child_cb() -> None:
+        fifo_counts["child"] += 1
+        child_done.set()
+
+    async def _filler_block() -> None:
+        await release_fillers.wait()
+
+    try:
+        tok0 = TurnCancellationToken(generation_id=1)
+        tok0.register_cleanup(_cb1)
+        tok0.register_cleanup(_cb2)
+        c0 = tok0.create_child()
+        c0.register_cleanup(_child_cb)
+        stream_fifo._schedule_detached_cleanup(
+            response_tokens=[tok0], generation_id=1, response_id="r0"
+        )
+        await asyncio.wait_for(cb1_entered.wait(), timeout=1.0)
+
+        # Spawn 4 additional blocking workers so the 5th worker evicts worker 0 (cap = 4).
+        for idx in range(1, 5):
+            ftok = TurnCancellationToken(generation_id=idx + 1)
+            ftok.register_cleanup(_filler_block)
+            stream_fifo._schedule_detached_cleanup(
+                response_tokens=[ftok], generation_id=idx + 1, response_id=f"r{idx}"
+            )
+
+        await asyncio.wait_for(cb2_done.wait(), timeout=1.5)
+        await asyncio.wait_for(child_done.wait(), timeout=1.5)
+        assert fifo_counts == {"cb1": 1, "cb2": 1, "child": 1}
+        assert tok0.has_pending_cleanups is False
+    finally:
+        release_fillers.set()
+        await stream_fifo.cleanup("disconnect")
+
+    # Part 2: Disconnect cleanup() mid-cb1 preserves cb2 and child callback exactly once.
+    sid_disc = "sess-g3-m1-disc"
+    stream_disc = StreamingSessionManager(
+        session_store=_FakeStore(sid_disc),  # type: ignore[arg-type]
+        registry=ActiveStreamRegistry(),
+    ).create_session(session_id=sid_disc, websocket=_FakeWS())
+    dcb1_entered = asyncio.Event()
+    never = asyncio.Event()
+    disc_counts = {"cb1": 0, "cb2": 0, "child": 0}
+
+    async def _dcb1() -> None:
+        disc_counts["cb1"] += 1
+        dcb1_entered.set()
+        await never.wait()
+
+    async def _dcb2() -> None:
+        disc_counts["cb2"] += 1
+
+    async def _dchild_cb() -> None:
+        disc_counts["child"] += 1
+
+    disc_tok = TurnCancellationToken(generation_id=10)
+    disc_tok.register_cleanup(_dcb1)
+    disc_tok.register_cleanup(_dcb2)
+    dchild = disc_tok.create_child()
+    dchild.register_cleanup(_dchild_cb)
+    stream_disc._schedule_detached_cleanup(
+        response_tokens=[disc_tok], generation_id=10, response_id="r-disc"
+    )
+    await asyncio.wait_for(dcb1_entered.wait(), timeout=1.0)
+    await stream_disc.cleanup("disconnect")
+    assert disc_counts == {"cb1": 1, "cb2": 1, "child": 1}
+    assert disc_tok.has_pending_cleanups is False
+    assert sum(1 for t in stream_disc._tasks if not t.done()) == 0
+
+
+@pytest.mark.asyncio
+async def test_m25_g3_l1_detached_worker_stt_runs_concurrently_and_timeout_preserves_unstarted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M25-G3-L1: STT snapshot runs concurrently with stalled response cleanup; timed-out unstarted response cb re-queues."""
+    import app.services.streaming.session_manager as sm_mod
+
+    monkeypatch.setattr(sm_mod, "_DETACHED_PER_TOKEN_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(sm_mod, "_DETACHED_WORKER_TIMEOUT_SECONDS", 0.12)
+
+    sid = "sess-g3-l1"
+    stream = StreamingSessionManager(
+        session_store=_FakeStore(sid),  # type: ignore[arg-type]
+        registry=ActiveStreamRegistry(),
+    ).create_session(session_id=sid, websocket=_FakeWS())
+
+    stt_ran = asyncio.Event()
+    ok_resp_ran = False
+    never = asyncio.Event()
+
+    async def _stall_cb1() -> None:
+        await never.wait()
+
+    async def _stall_cb2() -> None:
+        await never.wait()
+
+    async def _ok_resp_cb() -> None:
+        nonlocal ok_resp_ran
+        ok_resp_ran = True
+
+    async def _ok_stt_cb() -> None:
+        stt_ran.set()
+
+    resp_tok = TurnCancellationToken(generation_id=1)
+    resp_tok.register_cleanup(_stall_cb1)
+    resp_tok.register_cleanup(_stall_cb2)
+    resp_tok.register_cleanup(_ok_resp_cb)
+    stt_tok = TurnCancellationToken(generation_id=1)
+    stt_tok.register_cleanup(_ok_stt_cb)
+
+    worker = stream._schedule_detached_cleanup(
+        response_tokens=[resp_tok],
+        stt_tokens=[stt_tok],
+        generation_id=1,
+        response_id="r-l1",
+    )
+    assert worker is not None
+    await asyncio.wait_for(worker, timeout=2.0)
+
+    # STT ran concurrently without waiting for stalled response callbacks.
+    assert stt_ran.is_set()
+    # Response worker timed out before starting ok_resp_cb and re-queued resp_tok.
+    assert ok_resp_ran is False
+    assert resp_tok.has_pending_cleanups is True
+    assert resp_tok in stream._pending_response_cleanup_tokens
+
+    # Subsequent session.cleanup() drains the preserved unstarted callback.
+    await stream.cleanup("disconnect")
+    assert ok_resp_ran is True
+    assert resp_tok.has_pending_cleanups is False
+
+
+@pytest.mark.asyncio
+async def test_m25_g3_l5_tts_connected_zero_text_emitted_cancels_cleanly() -> None:
+    """M25-G3-L5 (§I #3): Interrupt while TTS start() is paused emits no text, no audio, and no audio_end."""
+    start_entered = asyncio.Event()
+    start_release = asyncio.Event()
+    tts_cancelled = asyncio.Event()
+    sent_texts: list[str] = []
+
+    class _StartBarrierTTSSession(StreamingTTSSession):
+        def __init__(self, caps: TTSCapabilities) -> None:
+            self._caps = caps
+            self._closed = False
+            self._gate = asyncio.Event()
+
+        @property
+        def capabilities(self) -> TTSCapabilities:
+            return self._caps
+
+        @property
+        def is_closed(self) -> bool:
+            return self._closed
+
+        async def start(self) -> None:
+            start_entered.set()
+            await start_release.wait()
+
+        async def send_text(self, text: str, *, flush: bool = False) -> None:
+            _ = flush
+            sent_texts.append(text)
+
+        async def finish_input(self) -> None:
+            return None
+
+        async def events(self):
+            await self._gate.wait()
+            if False:
+                yield TTSAudioChunkEvent(
+                    audio_bytes=b"", chunk_index=0, codec=CODEC_PCM_S16LE_24K, sample_rate=24000
+                )
+
+        async def cancel(self, reason: str = "cancelled") -> None:
+            _ = reason
+            self._closed = True
+            tts_cancelled.set()
+            self._gate.set()
+
+        async def close(self) -> None:
+            self._closed = True
+            self._gate.set()
+
+    class _StartBarrierTTSProvider(StreamingTTSProvider):
+        def __init__(self) -> None:
+            self._caps = TTSCapabilities(
+                provider_name="mock",
+                model_name="mock-v1",
+                supports_streaming_input=True,
+                supports_streaming_output=True,
+                supports_alignment=False,
+                supports_server_cancel=True,
+                supported_codecs=(CODEC_PCM_S16LE_24K,),
+                supported_sample_rates=(24000,),
+                max_chars_per_message=500,
+            )
+
+        @property
+        def capabilities(self) -> TTSCapabilities:
+            return self._caps
+
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        def create_session(
+            self, config: TTSSessionConfig, *, cancel_token: TurnCancellationToken
+        ) -> StreamingTTSSession:
+            _ = (config, cancel_token)
+            return _StartBarrierTTSSession(self._caps)
+
+        async def close(self) -> None:
+            return None
+
+    sid = "sess-g3-l5-tts-zero"
+    router = TTSProviderRouter(
+        providers={"mock": _StartBarrierTTSProvider()},
+        default_provider="mock",
+        default_codec_name="pcm_s16le_24k",
+        default_voice_id="EXAVITQu4vr4xnSDxMaL",
+    )
+    coord = StreamingResponseCoordinator(
+        orchestrator=_StaticOrchestrator(_track_outcome(sid)),  # type: ignore[arg-type]
+        settings=Settings(app_env="test", streaming_llm_enabled=False, streaming_tts_enabled=True),
+    )
+    ws = _FakeWS()
+    stream = StreamingSessionManager(
+        session_store=_FakeStore(sid),  # type: ignore[arg-type]
+        registry=ActiveStreamRegistry(),
+        tts_router=router,
+        response_coordinator=coord,
+        barge_in_config=BargeInConfig(enabled=True),
+    ).create_session(session_id=sid, websocket=ws)
+    stream._tts_route = router.resolve()
+    stream.start_background_tasks()
+    try:
+        tok = stream.begin_response_generation(turn_id="t1", response_id="r1")
+        handoff_task = asyncio.create_task(
+            coord.handle_transcript_handoff(
+                session=stream,
+                handoff=_handoff(sid, "t1"),
+                response_id="r1",
+                token=tok,
+            )
+        )
+        await asyncio.wait_for(start_entered.wait(), timeout=1.0)
+        res = stream.interrupt_active_response_nowait(reason="barge_in")
+        assert res["cancelled_at_stage"] == "tts"
+        start_release.set()
+        await asyncio.gather(handoff_task, return_exceptions=True)
+        await stream.drain_downlink()
+        assert sent_texts == []
+        assert tts_cancelled.is_set()
+        assert ws.sent_bytes == []
+        assert not any(m["type"] == "tts.audio_end" for m in ws.sent_text)
+    finally:
+        start_release.set()
+        await stream.cleanup("disconnect")

@@ -152,6 +152,44 @@ def test_barge_in_settings_defaults_and_strict_validation() -> None:
             Settings(app_env="test", vad_neg_threshold=0.45, barge_in_speech_threshold=0.40)
         )
 
+    # M25-G3-L3: Direct BargeInConfig rejects bool/wrong-type float and flag fields.
+    for bad_bool in (1, 0, "true", None):
+        with pytest.raises(ValueError, match="barge_in_enabled"):
+            BargeInConfig(enabled=bad_bool).validate()  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="barge_in_allow_during_processing"):
+            BargeInConfig(allow_during_processing=bad_bool).validate()  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="barge_in_history_patch_enabled"):
+            BargeInConfig(history_patch_enabled=bad_bool).validate()  # type: ignore[arg-type]
+    for bad_num in (True, False, "0.65", None):
+        with pytest.raises(ValueError, match="barge_in_speech_threshold"):
+            BargeInConfig(speech_threshold=bad_num).validate()  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="neg_threshold"):
+            BargeInConfig(neg_threshold=bad_num).validate()  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="window_duration_ms"):
+            BargeInConfig(window_duration_ms=bad_num).validate()  # type: ignore[arg-type]
+    # Valid int/float combinations and Settings parity pass.
+    valid_direct = BargeInConfig(
+        speech_threshold=1,
+        neg_threshold=0,
+        window_duration_ms=32,
+    )
+    valid_direct.validate()
+    from_cfg = BargeInConfig.from_settings(
+        Settings(
+            app_env="test",
+            barge_in_enabled=True,
+            barge_in_speech_threshold=0.7,
+            vad_neg_threshold=0.35,
+            barge_in_min_speech_ms=192,
+            barge_in_cooldown_ms=300,
+        )
+    )
+    assert from_cfg.enabled is True
+    assert from_cfg.speech_threshold == 0.7
+    assert from_cfg.neg_threshold == 0.35
+    assert from_cfg.min_speech_ms == 192
+    assert from_cfg.cooldown_ms == 300
+
 
 @pytest.mark.asyncio
 async def test_endpointing_populates_and_clears_pending_probabilities() -> None:

@@ -769,3 +769,111 @@ async def test_scenario_6_before_audio_tier1_and_tier2_history_status() -> None:
     finally:
         await stream.cleanup()
 
+
+@pytest.mark.asyncio
+async def test_m25_g3_l5_real_orchestrator_graph_window_c_pause_and_cas_patch() -> None:
+    """M25-G3-L5: Real OrchestratorGraph paused inside save_session_cas() after line 368 reconciles via ws-hpatch CAS."""
+    sid = "sess-g3-l5-window-c"
+    cas_entered = asyncio.Event()
+    cas_release = asyncio.Event()
+
+    class _PausingCASStore(_InMemoryCASStore):
+        def __init__(self, initial: SessionState) -> None:
+            super().__init__(initial)
+            self._paused_once = False
+
+        async def save_session_cas(self, session: SessionState, *, expected_version: int) -> None:
+            if not self._paused_once:
+                self._paused_once = True
+                cas_entered.set()
+                await cas_release.wait()
+            await super().save_session_cas(session, expected_version=expected_version)
+
+    store = _PausingCASStore(
+        SessionState(
+            session_id=sid,
+            auth=SessionAuthState(
+                is_authenticated=True,
+                auth_stage="verified",
+                auth_method="otp_verified",
+                customer_id=101,
+                customer_name="Ada",
+                auth_expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+            ),
+        )
+    )
+    track_agent = _BarrierAgent(
+        AgentOutput(
+            agent_name="order_agent",
+            action_performed="track",
+            status="success",
+            customer_response="Order ORD-1001 is out for delivery.",
+            structured_data={"order_id": "ORD-1001", "status": "out_for_delivery"},
+        )
+    )
+    settings = Settings(app_env="test", streaming_llm_enabled=False, streaming_tts_enabled=False)
+    graph = OrchestratorGraph(
+        session_store=store,  # type: ignore[arg-type]
+        classifier=_StubClassifier(
+            IntentClassification(
+                intent="order",
+                sub_action="track",
+                confidence=0.95,
+                entities=ExtractedEntities(order_id="ORD-1001"),
+            )
+        ),  # type: ignore[arg-type]
+        settings=settings,
+        agents={"order": track_agent},  # type: ignore[dict-item]
+    )
+    coord = StreamingResponseCoordinator(orchestrator=graph, settings=settings)
+    stream = StreamingSessionManager(
+        session_store=store,  # type: ignore[arg-type]
+        registry=ActiveStreamRegistry(),
+        response_coordinator=coord,
+        barge_in_config=BargeInConfig(enabled=True, history_patch_enabled=True),
+    ).create_session(session_id=sid, websocket=_FakeWS())
+    stream.start_background_tasks()
+    try:
+        tok = stream.begin_response_generation(turn_id="turn-001", response_id="resp-001")
+        handoff_task = asyncio.create_task(
+            coord.handle_transcript_handoff(
+                session=stream,
+                handoff=STTTranscriptHandoff(
+                    session_id=sid,
+                    turn_id="turn-001",
+                    generation_id=tok.generation_id,
+                    provider="mock",
+                    mode="streaming",
+                    text="Where is order ORD-1001?",
+                    language="en",
+                    duration_seconds=0.5,
+                    is_valid=True,
+                    stt_ms=5.0,
+                ),
+                response_id="resp-001",
+                token=tok,
+            )
+        )
+        # Strictly after graph.py:368 evaluated cancel_token.is_cancelled as False.
+        await asyncio.wait_for(cas_entered.wait(), timeout=2.0)
+        res = stream.interrupt_active_response_nowait(reason="barge_in")
+        assert res["history_patch_scheduled"] is False
+
+        cas_release.set()
+        await asyncio.wait_for(handoff_task, timeout=2.0)
+        hpatch_tasks = [t for t in list(stream._tasks) if "ws-hpatch-" in t.get_name()]
+        assert len(hpatch_tasks) == 1
+        await asyncio.gather(*hpatch_tasks)
+
+        final_state = await store.get_session(sid)
+        assert final_state is not None
+        assert final_state.turn_count == 1
+        assert final_state.state_version == 2
+        asst = [t for t in final_state.conversation_history if t.role == "assistant"]
+        assert len(asst) == 1
+        assert asst[0].response_id == "resp-001"
+        assert asst[0].delivery_status == "cancelled_before_output"
+        assert asst[0].content == INTERRUPTED_BEFORE_SPEECH_TEXT
+    finally:
+        cas_release.set()
+        await stream.cleanup("disconnect")

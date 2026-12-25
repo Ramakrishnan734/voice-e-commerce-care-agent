@@ -630,3 +630,230 @@ async def test_response_cancel_reason_allowlist_and_rate_limiter_vs_vad() -> Non
         await stream.cleanup()
 
 
+@pytest.mark.asyncio
+async def test_m25_g3_l2_reconnect_seeds_response_id_past_prior_history() -> None:
+    """M25-G3-L2: Reconnecting WS to active Redis session seeds response_id past prior history."""
+    from contextlib import asynccontextmanager
+
+    sid = "sess-g3-l2-reconnect"
+
+    class _CASFakeStore:
+        def __init__(self) -> None:
+            self._s = SessionState(session_id=sid)
+            self._lock = asyncio.Lock()
+
+        @asynccontextmanager
+        async def session_lock(self, session_id: str, *, ttl_seconds: int = 15, wait_timeout: float = 2.0):
+            _ = (session_id, ttl_seconds, wait_timeout)
+            async with self._lock:
+                yield
+
+        async def get_session(self, session_id: str) -> Optional[SessionState]:
+            return self._s.model_copy(deep=True) if session_id == sid else None
+
+        async def save_session_cas(self, session: SessionState, *, expected_version: int) -> None:
+            assert session.state_version == expected_version
+            session.state_version = expected_version + 1
+            self._s = session.model_copy(deep=True)
+
+    store = _CASFakeStore()
+    reg = ActiveStreamRegistry()
+
+    # WS #1 connects on fresh session, allocates resp-001 and resp-002, commits both, disconnects.
+    ws1 = _FakeWS()
+    s1 = StreamingSessionManager(
+        session_store=store,  # type: ignore[arg-type]
+        registry=reg,
+    ).create_session(session_id=sid, websocket=ws1)
+    s1.start_background_tasks()
+    try:
+        await s1.handle_text_message(_ctrl(sid, "session.start", {}, seq=1))
+        r1 = s1._allocate_response_id()
+        r2 = s1._allocate_response_id()
+        assert (r1, r2) == ("resp-001", "resp-002")
+        state = await store.get_session(sid)
+        assert state is not None
+        state.append_turn("Hi", "Hello.", response_id=r1, assistant_delivery_status="completed")
+        state.append_turn("Order?", "Shipped.", response_id=r2, assistant_delivery_status="completed")
+        assert state.turn_count == 2
+        await store.save_session_cas(state, expected_version=state.state_version)
+    finally:
+        await s1.cleanup("disconnect")
+
+    # WS #2 reconnects to the SAME active Redis session and allocates resp-003, resp-004.
+    from app.orchestrator.graph import OrchestratorGraph
+    from app.services.streaming.lifecycle import ResponseHistoryContext
+
+    ws2 = _FakeWS()
+    orch = OrchestratorGraph(
+        session_store=store,  # type: ignore[arg-type]
+        classifier=None,  # type: ignore[arg-type]
+        settings=Settings(app_env="test"),
+    )
+    coord = StreamingResponseCoordinator(
+        orchestrator=orch,
+        settings=Settings(app_env="test", streaming_llm_enabled=False, streaming_tts_enabled=False),
+    )
+    s2 = StreamingSessionManager(
+        session_store=store,  # type: ignore[arg-type]
+        registry=reg,
+        response_coordinator=coord,
+        barge_in_config=BargeInConfig(enabled=True, history_patch_enabled=True),
+    ).create_session(session_id=sid, websocket=ws2)
+    s2.start_background_tasks()
+    try:
+        await s2.handle_text_message(_ctrl(sid, "session.start", {}, seq=1))
+        r3 = s2._allocate_response_id()
+        r4 = s2._allocate_response_id()
+        assert (r3, r4) == ("resp-003", "resp-004")
+
+        # Persist resp-003, then patch it on interrupt without touching resp-001/resp-002.
+        state2 = await store.get_session(sid)
+        assert state2 is not None
+        state2.append_turn("Cancel?", "Checking", response_id=r3, assistant_delivery_status="completed")
+        await store.save_session_cas(state2, expected_version=state2.state_version)
+
+        tok3 = s2.begin_response_generation(turn_id="t3", response_id=r3)
+        tok3.phase2_committed = True
+        tok3.history_context = ResponseHistoryContext(
+            response_id=r3,
+            is_tier1_policy=False,
+            emitted_parts=["Checking"],
+        )
+        res = s2.interrupt_active_response_nowait(reason="barge_in")
+        assert res["history_patch_scheduled"] is True
+        hpatch_tasks = [t for t in list(s2._tasks) if "ws-hpatch-" in t.get_name()]
+        assert len(hpatch_tasks) == 1
+        await asyncio.gather(*hpatch_tasks)
+
+        final_state = await store.get_session(sid)
+        assert final_state is not None
+        asst = [t for t in final_state.conversation_history if t.role == "assistant"]
+        assert [(t.response_id, t.delivery_status) for t in asst] == [
+            ("resp-001", "completed"),
+            ("resp-002", "completed"),
+            ("resp-003", "interrupted"),
+        ]
+    finally:
+        await s2.cleanup("disconnect")
+
+
+@pytest.mark.asyncio
+async def test_m25_g3_l5_full_uplink_queue_to_endpointing_barge_in_e2e() -> None:
+    """M25-G3-L5: Packed binary frames flow through uplink_queue -> EndpointingStateMachine -> BargeInGate -> Turn 2."""
+    from app.services.streaming.protocol import FRAME_UPLINK, pack_binary_frame
+
+    sid = "sess-g3-l5-uplink-e2e"
+    order_log: list[str] = []
+    store = _FakeStore([sid])
+    reg = ActiveStreamRegistry()
+    ws = _FakeWS()
+    clock = _FakeClock(10.0)
+    stt_prov = _RecordingSTTProvider(order_log)
+    stt_router = STTProviderRouter(
+        providers={"mock_stt": stt_prov},  # type: ignore[dict-item]
+        default_provider="mock_stt",
+    )
+    tts_prov = MockStreamingTTSProvider(chunk_size_bytes=960, chunks_per_clause=2)
+    tts_router = TTSProviderRouter(
+        providers={"mock": tts_prov},
+        default_provider="mock",
+        default_codec_name="pcm_s16le_24k",
+        default_voice_id="EXAVITQu4vr4xnSDxMaL",
+    )
+    turn2_started = asyncio.Event()
+    turn2_gens: list[int] = []
+
+    class _RecordingOrch:
+        async def run_streaming_turn_commit(
+            self,
+            session_id: str,
+            text: str,
+            *,
+            cancel_token: TurnCancellationToken,
+            response_id: Optional[str] = None,
+        ) -> StreamingTurnOutcome:
+            _ = (session_id, text, response_id)
+            turn2_gens.append(cancel_token.generation_id)
+            turn2_started.set()
+            return StreamingTurnOutcome(
+                committed=True,
+                route="order",
+                action_performed="track",
+                result=OrchestratorResult(
+                    session_id=sid,
+                    response_text="Turn two order status.",
+                    intent="order",
+                    sub_action="track",
+                    agent_name="order_agent",
+                    status="success",
+                ),
+            )
+
+    coord = StreamingResponseCoordinator(
+        orchestrator=_RecordingOrch(),  # type: ignore[arg-type]
+        settings=Settings(app_env="test", streaming_tts_enabled=True, tts_provider="mock"),
+    )
+    # 6 high-prob speech windows (192 ms >= 160 ms barge-in) followed by silence windows (min_silence_ms=160).
+    vad_engine = MockVADEngine(probabilities=[0.85] * 6 + [0.10] * 12)
+    stream = StreamingSessionManager(
+        session_store=store,  # type: ignore[arg-type]
+        registry=reg,
+        stt_router=stt_router,
+        tts_router=tts_router,
+        response_coordinator=coord,
+        vad_engine=vad_engine,
+        vad_config=EndpointingConfig(
+            speech_threshold=0.50,
+            neg_threshold=0.35,
+            min_speech_ms=96,
+            min_silence_ms=160,
+        ),
+        barge_in_config=BargeInConfig(
+            enabled=True,
+            speech_threshold=0.65,
+            min_speech_ms=160,
+            cooldown_ms=250,
+        ),
+        barge_in_clock=clock,
+    ).create_session(session_id=sid, websocket=ws, start_uplink_consumer=True)
+    stream.start_background_tasks()
+    try:
+        await stream.handle_text_message(
+            _ctrl(sid, "session.start", {"stt_provider": "mock_stt"}, seq=1)
+        )
+        await stream.drain_downlink()
+
+        # Activate Turn 1 (G = 1).
+        tok1 = stream.begin_response_generation(turn_id="turn-001", response_id="resp-001")
+        assert tok1.generation_id == 1
+        stream.state = StreamLifecycleState.SPEAKING
+
+        # Stream 16 packed binary PCM16 16kHz uplink frames (512 samples = 32 ms each).
+        for seq in range(1, 17):
+            frame = pack_binary_frame(
+                frame_type=FRAME_UPLINK,
+                codec=CODEC_PCM_S16LE_16K,
+                generation_id=0,
+                seq=seq,
+                ts_ms=seq * 32,
+                payload=_pcm(512),
+            )
+            await stream.handle_binary_message(frame)
+
+        await asyncio.wait_for(turn2_started.wait(), timeout=2.0)
+        await stream.drain_downlink()
+
+        assert tok1.is_cancelled is True
+        interrupted_evs = [m for m in ws.sent_text if m["type"] == "response.interrupted"]
+        assert len(interrupted_evs) == 1
+        intr = interrupted_evs[0]["payload"]
+        assert intr["trigger_source"] == "vad_barge_in"
+        assert intr["cancelled_generation_id"] == 1
+        assert intr["active_generation_id"] == 2
+        assert any(m["type"] == "transcript.final" for m in ws.sent_text)
+        assert turn2_gens == [3]
+        assert len(stt_prov.sessions) == 1
+        assert len(stt_prov.sessions[0]._audio_chunks) > 0
+    finally:
+        await stream.cleanup("disconnect")
