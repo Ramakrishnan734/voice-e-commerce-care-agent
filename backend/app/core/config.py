@@ -3,6 +3,7 @@
 from functools import lru_cache
 import math
 from pathlib import Path
+import re
 import secrets
 from typing import Any, Optional
 
@@ -15,6 +16,12 @@ _ROOT_ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
 _BACKEND_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 _EPHEMERAL_DEV_OTP_SECRET = secrets.token_hex(32)
 _OTP_SECRET_PLACEHOLDER = "change_me_to_a_32_plus_char_random_secret"
+_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_TTS_PCM_SAMPLE_RATES = {
+    "pcm_s16le_24k": 24000,
+    "pcm_s16le_16k": 16000,
+    "pcm_s16le_8k": 8000,
+}
 
 
 class Settings(BaseSettings):
@@ -149,8 +156,41 @@ class Settings(BaseSettings):
     llm_stream_max_context_chars: int = 2048
     llm_stream_max_output_chars: int = 800
 
+    # Streaming Text-to-Speech (VoiceCare v2 M24 — opt-in fail-safe default)
+    streaming_tts_enabled: bool = False
+    tts_provider: str = "elevenlabs"
+    tts_output_codec: str = "pcm_s16le_24k"
+    tts_connect_timeout_seconds: float = 2.0
+    tts_first_audio_timeout_seconds: float = 3.0
+    tts_stream_timeout_seconds: float = 15.0
+    tts_backpressure_timeout_seconds: float = 3.0
+    tts_goodbye_drain_timeout_seconds: float = 5.0
+    tts_downlink_chunk_ms: int = 40
+    tts_first_clause_min_chars: int = 24
+    tts_subsequent_clause_min_chars: int = 48
+    tts_min_sentence_chars: int = 12
+    tts_max_clause_chars: int = 180
+    tts_buffer_max_delay_ms: int = 400
+    tts_max_total_chars: int = 1500
+    tts_emit_alignment: bool = False
+
     # Live Provider Verification Kill-Switch (MUST remain false by default)
     enable_live_provider_tests: bool = False
+
+    @field_validator("streaming_llm_enabled", mode="before")
+    @classmethod
+    def _validate_streaming_llm_switch(cls, value: Any) -> bool:
+        return parse_strict_bool_switch(value, var_name="STREAMING_LLM_ENABLED")
+
+    @field_validator("streaming_tts_enabled", mode="before")
+    @classmethod
+    def _validate_streaming_tts_switch(cls, value: Any) -> bool:
+        return parse_strict_bool_switch(value, var_name="STREAMING_TTS_ENABLED")
+
+    @field_validator("tts_emit_alignment", mode="before")
+    @classmethod
+    def _validate_tts_emit_alignment_switch(cls, value: Any) -> bool:
+        return parse_strict_bool_switch(value, var_name="TTS_EMIT_ALIGNMENT")
 
     @field_validator("enable_live_provider_tests", mode="before")
     @classmethod
@@ -320,6 +360,80 @@ class Settings(BaseSettings):
         if not (64 <= self.llm_stream_max_output_chars <= 4000):
             raise RuntimeError("LLM_STREAM_MAX_OUTPUT_CHARS must be in [64, 4000].")
 
+        if not _VOICE_ID_RE.fullmatch(self.elevenlabs_voice_id or ""):
+            raise RuntimeError(
+                "ELEVENLABS_VOICE_ID must match ^[A-Za-z0-9_-]{1,64}$."
+            )
+        tts_provider = self.tts_provider.strip().lower()
+        if tts_provider not in ("elevenlabs", "mock"):
+            raise RuntimeError(f"Unsupported TTS_PROVIDER: '{self.tts_provider}'")
+        tts_codec = self.tts_output_codec.strip().lower()
+        if tts_codec not in ("pcm_s16le_24k", "pcm_s16le_16k", "pcm_s16le_8k", "mp3"):
+            raise RuntimeError(f"Unsupported TTS_OUTPUT_CODEC: '{self.tts_output_codec}'")
+        if not math.isfinite(self.tts_stream_timeout_seconds) or not (
+            0.0 < self.tts_stream_timeout_seconds <= 60.0
+        ):
+            raise RuntimeError("TTS_STREAM_TIMEOUT_SECONDS must be a finite number in (0, 60].")
+        if (
+            not math.isfinite(self.tts_connect_timeout_seconds)
+            or self.tts_connect_timeout_seconds <= 0.0
+            or self.tts_connect_timeout_seconds > self.tts_stream_timeout_seconds
+        ):
+            raise RuntimeError(
+                "TTS_CONNECT_TIMEOUT_SECONDS must be finite, > 0, and <= TTS_STREAM_TIMEOUT_SECONDS."
+            )
+        if (
+            not math.isfinite(self.tts_first_audio_timeout_seconds)
+            or self.tts_first_audio_timeout_seconds <= 0.0
+            or self.tts_first_audio_timeout_seconds > self.tts_stream_timeout_seconds
+        ):
+            raise RuntimeError(
+                "TTS_FIRST_AUDIO_TIMEOUT_SECONDS must be finite, > 0, and <= TTS_STREAM_TIMEOUT_SECONDS."
+            )
+        if not math.isfinite(self.tts_backpressure_timeout_seconds) or not (
+            0.0 < self.tts_backpressure_timeout_seconds <= 30.0
+        ):
+            raise RuntimeError(
+                "TTS_BACKPRESSURE_TIMEOUT_SECONDS must be a finite number in (0, 30]."
+            )
+        if not math.isfinite(self.tts_goodbye_drain_timeout_seconds) or not (
+            0.0 < self.tts_goodbye_drain_timeout_seconds <= 15.0
+        ):
+            raise RuntimeError(
+                "TTS_GOODBYE_DRAIN_TIMEOUT_SECONDS must be a finite number in (0, 15]."
+            )
+        if not (20 <= self.tts_downlink_chunk_ms <= 200):
+            raise RuntimeError("TTS_DOWNLINK_CHUNK_MS must be in [20, 200].")
+        pcm_sr = _TTS_PCM_SAMPLE_RATES.get(tts_codec)
+        if pcm_sr is not None:
+            derived_chunk_bytes = (pcm_sr * 2 * self.tts_downlink_chunk_ms) // 1000
+            if derived_chunk_bytes > self.ws_max_binary_payload_bytes:
+                raise RuntimeError(
+                    "Derived TTS downlink chunk size exceeds WS_MAX_BINARY_PAYLOAD_BYTES."
+                )
+        if not (4 <= self.tts_min_sentence_chars <= 80):
+            raise RuntimeError("TTS_MIN_SENTENCE_CHARS must be in [4, 80].")
+        if not (8 <= self.tts_first_clause_min_chars <= 120):
+            raise RuntimeError("TTS_FIRST_CLAUSE_MIN_CHARS must be in [8, 120].")
+        if not (16 <= self.tts_subsequent_clause_min_chars <= 240):
+            raise RuntimeError("TTS_SUBSEQUENT_CLAUSE_MIN_CHARS must be in [16, 240].")
+        if not (60 <= self.tts_max_clause_chars <= 500):
+            raise RuntimeError("TTS_MAX_CLAUSE_CHARS must be in [60, 500].")
+        if not (100 <= self.tts_buffer_max_delay_ms <= 2000):
+            raise RuntimeError("TTS_BUFFER_MAX_DELAY_MS must be in [100, 2000].")
+        if not (128 <= self.tts_max_total_chars <= 4000):
+            raise RuntimeError("TTS_MAX_TOTAL_CHARS must be in [128, 4000].")
+        if not (
+            self.tts_min_sentence_chars
+            <= self.tts_first_clause_min_chars
+            <= self.tts_subsequent_clause_min_chars
+            <= self.tts_max_clause_chars
+            <= self.tts_max_total_chars
+        ):
+            raise RuntimeError(
+                "TTS clause bounds must satisfy min_sentence <= first_clause <= subsequent_clause <= max_clause <= max_total."
+            )
+
         if self.is_production:
             if self.enable_live_provider_tests:
                 raise RuntimeError(
@@ -332,6 +446,10 @@ class Settings(BaseSettings):
             if provider == "mock":
                 raise RuntimeError(
                     "Mock OTP delivery (OTP_DELIVERY_PROVIDER=mock) is strictly forbidden in production."
+                )
+            if self.streaming_tts_enabled and tts_provider == "mock":
+                raise RuntimeError(
+                    "Mock streaming TTS (TTS_PROVIDER=mock) is strictly forbidden in production when STREAMING_TTS_ENABLED=true."
                 )
             secret = (self.otp_secret_key or "").strip()
             if (

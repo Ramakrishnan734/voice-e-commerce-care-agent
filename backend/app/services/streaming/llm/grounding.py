@@ -429,6 +429,58 @@ def _trailing_tag_prefix_len(text: str, tag: str) -> int:
     return 0
 
 
+class VisibleTextDetector:
+    """Lightweight detector identifying first non-whitespace text outside `<think>...</think>`."""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._tag_holdback = ""
+        self.has_visible: bool = False
+
+    def feed(self, raw_delta: str) -> bool:
+        """Consume one raw delta and return True once visible non-whitespace text has appeared."""
+        if self.has_visible or not raw_delta:
+            return self.has_visible
+        cleaned = _strip_control_chars(raw_delta)
+        if not cleaned:
+            return False
+
+        buf = self._tag_holdback + cleaned
+        self._tag_holdback = ""
+        visible_parts: list[str] = []
+
+        while buf:
+            lower_buf = buf.lower()
+            if not self._in_think:
+                idx = lower_buf.find(_THINK_OPEN_TAG)
+                if idx != -1:
+                    visible_parts.append(buf[:idx])
+                    buf = buf[idx + len(_THINK_OPEN_TAG) :]
+                    self._in_think = True
+                    continue
+                hold_len = _trailing_tag_prefix_len(buf, _THINK_OPEN_TAG)
+                if hold_len > 0:
+                    visible_parts.append(buf[:-hold_len])
+                    self._tag_holdback = buf[-hold_len:]
+                    break
+                visible_parts.append(buf)
+                break
+
+            idx = lower_buf.find(_THINK_CLOSE_TAG)
+            if idx != -1:
+                buf = buf[idx + len(_THINK_CLOSE_TAG) :]
+                self._in_think = False
+                continue
+            hold_len = _trailing_tag_prefix_len(buf, _THINK_CLOSE_TAG)
+            if hold_len > 0:
+                self._tag_holdback = buf[-hold_len:]
+            break
+
+        if any(part.strip() for part in visible_parts):
+            self.has_visible = True
+        return self.has_visible
+
+
 class StreamOutputSanitizer:
     """Strips split `<think>...</think>` tags and detects unauthorized mutation claims."""
 

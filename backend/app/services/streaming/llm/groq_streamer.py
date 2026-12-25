@@ -18,7 +18,7 @@ from app.services.streaming.llm.events import (
     ProviderDelta,
     StreamingLLMError,
 )
-from app.services.streaming.llm.grounding import GroundedStreamRequest
+from app.services.streaming.llm.grounding import GroundedStreamRequest, VisibleTextDetector
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +319,7 @@ class GroqResponseStreamer(StreamingLLMProvider):
         overall_deadline = started + self._overall_timeout_seconds
         first_token_deadline = started + self._first_token_timeout_seconds
         first_token_seen = False
+        visible_detector = VisibleTextDetector()
 
         stream_cm = client.stream("POST", url, headers=headers, json=body)
         response: Optional[httpx.Response] = None
@@ -433,7 +434,8 @@ class GroqResponseStreamer(StreamingLLMProvider):
                 delta = choice.get("delta")
                 content = delta.get("content") if isinstance(delta, dict) else None
                 if isinstance(content, str) and content != "":
-                    first_token_seen = True
+                    if not first_token_seen and visible_detector.feed(content):
+                        first_token_seen = True
                     yield ProviderDelta(text=content, finish_reason=finish_reason)
                 elif finish_reason is not None:
                     yield ProviderDelta(text="", finish_reason=finish_reason)
