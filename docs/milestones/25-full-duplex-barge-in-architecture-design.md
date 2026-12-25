@@ -1,9 +1,9 @@
 # Milestone 25 — Full-Duplex Barge-In & Cancellation Propagation Architecture & Design
 
-**Status:** Gate 1 Architecture & Design — Approved *(Independent Review PASS: `0C / 0H / 0M / 0L`; Zero M25 Runtime Code)*
+**Status:** Gate 1 Approved & Published (`ad49bb2`) | Gate 2 Implemented Locally (`5aecf38`) | Gate 3 Remediation Complete & Independently Re-Audited *(PASS: `0C / 0H / 0M / 0L`; 3 Additive Local Commits — NOT Pushed)*
 **Date:** `2026-12-25`
-**Published M24 Baseline:** `main` @ `48f1009ed3778cb5bae953205fecbce51188c240` (`HEAD == origin/main` at audit time)
-**VoiceCare v2 Progress:** `7 / 18` implemented (`38.89%`; M25 Gate 1 design only)
+**Published M24 Baseline:** `main` @ `48f1009ed3778cb5bae953205fecbce51188c240` | **Published M25 Gate 1 Baseline:** `ad49bb2593dd93df327178ff7c8ac4345668e514` | **Pre-Remediation Local HEAD:** `5aecf3804f8443f5a92bf028a1cbaa0574d8b870`
+**VoiceCare v2 Progress:** `8 / 18` implemented (`44.44%`; M18–M24 + M25 Gate 1 published; M25 Gate 2 + Gate 3 remediation local — NOT pushed)
 
 ---
 
@@ -575,3 +575,45 @@ All seven Gate 1 open decisions were explicitly approved by the user and impleme
 
 - **Pre-Implementation Backup:** `m25_gate2_pre_impl_backup_20261225T124153Z.tar.gz` (19 files, `109,154` bytes, SHA-256 `891adad174ced1558c343b5c7806919573b43159df6825d33bb68bbd1f9a58f1`).
 - **Git Status:** 6 dependency-ordered **local** Conventional Commits created on `main` above `ad49bb2593dd93df327178ff7c8ac4345668e514` (**NOT pushed to GitHub**).
+- *Post-Gate-2 Note:* The Gate 3 pre-publication audit subsequently identified `M25-G3-M1` (Medium) and `M25-G3-L1`–`L5` (Low), including 3 trailing EOF blank lines missed before those test files were tracked. See **§R** below for the additive remediation record (historical §P and §Q evidence above is preserved verbatim).
+
+---
+
+## R. Gate 3 Remediation Record & Independent Re-Audit Ledger
+
+### R.1 Triggering Gate 3 Pre-Publication Audit
+- **Auditor:** Fresh read-only `research` subagent `78bbfe5b1f4ed62aa1488ade3280d61c` (`Model="pro"`).
+- **Audited Range:** `ad49bb2593dd93df327178ff7c8ac4345668e514..5aecf3804f8443f5a92bf028a1cbaa0574d8b870` (6 original local M25 commits; preserved untouched — zero amend/rebase/reset).
+- **Pre-Remediation Verdict:** `BLOCKED / ACTION REQUIRED` (`0 Critical / 0 High / 1 Medium / 5 Low`).
+- **Pre-Remediation Backup:** `m25_gate3_remediation_backup_20261225T180348Z.tar.gz` (9 files, `89,465` bytes, `403,568` uncompressed bytes, SHA-256 `e61eba46f00bd5f8bcfbeb8e02b5f1c08fd6db3db4de0be47837f226342ab947`; Gate 2 archive `891adad1...` preserved intact).
+
+### R.2 Remediated Findings (`9` Modified Files, Additive Local Commits Only — NO Push)
+
+| ID | Severity | Target File(s) | Summary | Remediation Implemented |
+|---|---|---|---|---|
+| `M25-G3-M1` | Medium | `backend/app/services/streaming/lifecycle.py`, `backend/tests/test_barge_in_races.py` | `TurnCancellationToken.run_cleanups()` eagerly cleared `_cleanups` and `_children`, risking lost unstarted sibling callbacks/children under `CancelledError` | Added recursive `has_pending_cleanups` property; popped callbacks one-by-one (`while self._cleanups: cb = self._cleanups.pop(0)`); guarded sync `cb()` raises and `asyncio.wait` settle-wait cancellation; retained children until `not child.has_pending_cleanups`. Added unit + real `StreamingSession` FIFO cap-4 eviction and disconnect harvest tests. |
+| `M25-G3-L1` | Low | `backend/app/services/streaming/session_manager.py`, `backend/tests/test_barge_in_races.py` | Sequential `2.2s` response + STT cleanups inside `2.5s` detached worker starved STT and dropped unstarted response tokens on timeout | Ran `resp_snap` and `stt_snap` concurrently inside `_run_inner()` and `StreamingSession.cleanup()` (with cancellation propagation + done callbacks); on `_worker()` overall timeout, re-queued tokens where `tok.has_pending_cleanups` (guarded by `not self._cleaned_up`). Added concurrency + timeout re-queue test. |
+| `M25-G3-L2` | Low | `backend/app/services/streaming/session_manager.py`, `backend/tests/test_ws_barge_in_integration.py` | `_response_counter` reset to `0` on WS reconnect to an active Redis session | Added `_RESP_ID_NUM_RE = re.compile(r"^resp-(\d+)$")` and monotonically seeded `self._response_counter = max(self._response_counter, session_state.turn_count, max_hist_resp)` in `_handle_session_start()`. Added reconnect test verifying `resp-003`/`resp-004` and targeted patch isolation. |
+| `M25-G3-L3` | Low | `backend/app/services/streaming/vad/barge_in.py`, `backend/tests/test_barge_in_gate.py` | Direct `BargeInConfig.validate()` did not reject `bool` on float fields or non-`bool` flag fields | Added explicit `isinstance(..., bool)` checks for `enabled`, `allow_during_processing`, `history_patch_enabled` and `not isinstance(..., bool) and isinstance(..., (int, float))` checks for `speech_threshold`, `neg_threshold`, `window_duration_ms`. Added targeted validation and parity tests. |
+| `M25-G3-L4` | Low | 3 test files, `25-full-duplex-barge-in-architecture-design.md`, `PROJECT_STATUS.md` | `git diff --check` exited `2` on trailing EOF blank lines in 3 test files; stale Gate 1/v2 status lines in docs | Trimmed EOF blank lines (`git diff --check ad49bb2...` now exits `0` / `DIFF_CHECK=PASS`); updated doc headers and `PROJECT_STATUS.md` accurately distinguishing Gate 1 / Gate 2 / Gate 3 / unpublished state. |
+| `M25-G3-L5` | Low | `test_barge_in_races.py`, `test_ws_barge_in_integration.py`, `test_barge_in_history_consistency.py` | Missing isolation tests for TTS connected with 0 text (§I #3), full `uplink_queue -> EndpointingStateMachine` E2E barge-in, and real `OrchestratorGraph` Window C pause | Added `test_m25_g3_l5_tts_connected_zero_text_emitted_cancels_cleanly`, `test_m25_g3_l5_full_uplink_queue_to_endpointing_barge_in_e2e`, and `test_m25_g3_l5_real_orchestrator_graph_window_c_pause_and_cas_patch` (all deterministic, zero live calls). |
+
+### R.3 Post-Remediation Offline Verification Evidence (`ENABLE_LIVE_PROVIDER_TESTS` unset/`false`, zero live calls)
+
+| Verification Suite | Command | Result |
+|---|---|---|
+| M25 Focused Suite | `./.venv/bin/pytest -q tests/test_barge_in_gate.py tests/test_barge_in_history_consistency.py tests/test_barge_in_races.py tests/test_ws_barge_in_integration.py` | **`46 passed`** in `5.13s` |
+| Live-Provider Kill-Switch | `./.venv/bin/pytest -q tests/test_live_provider_gate.py` | **`17 passed`** in `0.19s` |
+| Live-Smoke Skip Audit | `./.venv/bin/pytest -q -k "live_smoke"` | **`6 skipped, 443 deselected`** in `0.41s` |
+| M19–M24 Streaming & Protocol (22 files) | Sequential `./.venv/bin/pytest -q ...` | **`271 passed, 4 skipped`** in `14.58s` |
+| Full Backend Regression | `./.venv/bin/pytest -q` | **`443 passed, 6 skipped`** in `36.61s` |
+| Frontend Regression | `npm test -- --run` (from `frontend/`) | **`24 passed (24)`** in `1.02s` |
+| Diff/Secret/Scope Hygiene | `git diff --check ad49bb2...`, secret scan, default flag check | `DIFF_CHECK=PASS`, `SECRET_SCAN=CLEAN`, `0` `frontend/`/`requirements.txt`/`.env`/ONNX edits, all 5 default feature flags `False` |
+
+### R.4 Fresh Independent Gate 3 Re-Audit Ledger
+- **Reviewer:** Fresh read-only `research` subagent `832698a0c8506a674b9af63b13ea3397` (`Role: "Independent M25 Gate 3 Remediation Re-Auditor"`).
+- **Model Disclosure:** Invoked with `Model="pro"` (explicitly approved substitution; Claude Opus and Claude Sonnet were unavailable as selectable subagent models and were **not** used).
+- **Verdict:** **`PASS`** — **`0 Critical / 0 High / 0 Medium / 0 Low`**.
+- **Per-Finding Status:** `M25-G3-M1`, `M25-G3-L1`, `M25-G3-L2`, `M25-G3-L3`, `M25-G3-L4`, and `M25-G3-L5` all independently verified **`RESOLVED`**; `DIFF_CHECK_EXIT=0`; `SECRET_PATTERNS_HIT: []`; zero out-of-scope edits; original 6 M25 commits untouched.
+- **Non-Blocking Informational Notes (no action required):** (1) `session_manager.py:94` `$` in `^resp-(\d+)$` matches before trailing `\n` (`re.fullmatch` would be stricter, though IDs are internally generated); (2) `lifecycle.py:224-242` an empty child whose final callback was cancelled mid-run stays in `parent._children` until next `run_cleanups()` call (`has_pending_cleanups` accurately returns `False`); (3) `lifecycle.py:174` `asyncio.create_task(coro)` sits outside the sync `cb()` `try` block (pre-existing, safe under typed `async def` contract).
+- **Local Publication:** 3 additive local Conventional Commits created on `main` above `5aecf3804f8443f5a92bf028a1cbaa0574d8b870` (`9` commits ahead of `origin/main` `ad49bb2593dd93df327178ff7c8ac4345668e514`; **NOT pushed to GitHub**).
