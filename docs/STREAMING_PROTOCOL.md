@@ -184,7 +184,7 @@ Required top-level fields: `v` (`== 2`), `type` (non-empty string), `session_id`
 
 | Event `type` | `payload` Schema | Purpose |
 |---|---|---|
-| `session.ready` | `{active_generation_id, state_version, stt_provider, stt_streaming, tts_provider, tts_streaming, tts_codec?, tts_sample_rate?, tts_voice_id?, tts_alignment_supported, response_mode, vad_enabled, max_binary_bytes: 65536, max_json_bytes: 32768, extensions: []}` | Handshake confirmation with real provider capabilities |
+| `session.ready` | `{active_generation_id, state_version, stt_provider, stt_streaming, stt_mode, stt_fallback_used, llm_streaming, llm_model, tts_provider, tts_streaming, tts_codec?, tts_sample_rate?, tts_voice_id?, tts_alignment_supported, response_mode, vad_enabled, barge_in_enabled, max_binary_bytes: 65536, max_json_bytes: 32768, extensions: []}` | Handshake confirmation with real provider and barge-in capabilities |
 | `vad.speech_start` | `{probability, frame_seq, vad_onset_ms}` | Silero VAD confirmed speech onset |
 | `vad.speech_end` | `{speech_duration_ms, silence_duration_ms, vad_endpoint_ms}` | Utterance endpoint finalized (`TTFA` start anchor) |
 | `transcript.partial` | `{text, provider, latency_ms, is_sanitized: true}` | Interim streaming STT result (only emitted by true streaming STT) |
@@ -196,11 +196,11 @@ Required top-level fields: `v` (`== 2`), `type` (non-empty string), `session_id`
 | `tts.audio_start` | `{provider, model, codec, sample_rate, channels, voice_id, alignment_enabled, source_mode}` | Precedes first binary `0x02` TTS chunk for `generation_id` (emitted lazily on first audio chunk) |
 | `tts.alignment` | `{chars, start_times_ms, durations_ms, chunk_index, normalized, offset_chars}` | Optional character-level alignment metadata (only when `TTS_EMIT_ALIGNMENT=true` and supported by provider; fenced on child `tts_token`, oversized frames dropped) |
 | `tts.audio_end` | `{provider, codec, total_bytes, chunks_sent, ttfb_ms, total_ms, tts_fallback, audio_duration_ms?, finish_reason: "completed" \| "truncated" \| "fallback", fallback_reason?}` | Authoritative end marker for `generation_id` emitted on parent token (suppressed only on external cancel or `tts_audio_start_rejected`) |
-| `response.interrupted` | `{cancelled_generation_id, active_generation_id, reason, cancelled_at_stage: "llm" \| "tts" \| "playback" \| "idle", cancel_propagation_ms}` | Authoritative cancellation fence broadcast to flush browser queue |
+| `response.interrupted` | `{cancelled_generation_id, active_generation_id, reason, trigger_source?: "vad_barge_in" \| "client_cancel" \| "new_turn" \| "otp_submitted", cancelled_at_stage: "llm" \| "tts" \| "playback" \| "idle" \| "draining" \| "closed", purged_downlink_items, history_patch_scheduled?: bool, cancel_propagation_ms}` | Authoritative cancellation fence broadcast to flush browser queue |
 | `turn.superseded` | `{discarded_turn_id, reason: "version_conflict_auth_transition" \| "version_conflict_stale_turn" \| "session_ended" \| "cancelled"}` | Explains why an in-flight turn aborted during optimistic commit |
 | `metrics.turn_waterfall` | `{turn_id, response_id, generation_id, mode, providers, stages_ms: {vad_endpoint_ms, stt_first_partial_ms, stt_final_ms, llm_route_ms, db_agent_ms, llm_ttft_ms, sentence_buffer_ms, tts_ttfb_ms, e2e_server_ttfa_ms}, barge_in_ms?}` | Per-turn raw measurements for live waterfall UI |
 | `pong` | `{client_ts_ms, server_ts_ms}` | Keepalive RTT response |
-| `session.error` | `{code, message, recoverable, retryable}` | Structured error notification |
+| `session.error` | `{code, message, recoverable, retryable}` | Structured error notification (`barge_in_disabled`, `vad_disabled`, `invalid_vad_config`, etc.) |
 | `session.ended` | `{reason, total_turns}` | Final server acknowledgment before close `1000` |
 
 ---

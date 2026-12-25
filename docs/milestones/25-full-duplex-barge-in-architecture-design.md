@@ -479,17 +479,19 @@ All tests must be **100% offline and deterministic**, using `asyncio.Event` barr
 
 ---
 
-## O. Open Decisions & Deferred Work (Resolve Before Gate 2)
+## O. Approved Decisions (D1–D7) & Deferred Work
 
-| # | Open Decision | Options | Recommended Default | Consequence |
+All seven Gate 1 open decisions were explicitly approved by the user and implemented in Gate 2:
+
+| # | Decision | Status | Approved & Implemented Value | Consequence |
 |---|---|---|---|---|
-| 1 | **Interrupted Tier 1/TTS history text format** | (a) Full outcome summary + `" [interrupted]"` vs (b) byte-ratio estimated text slice + `" [interrupted]"` | **(a)** for Tier 1 mutations/auth (`otp_pending_guard` preserves `SPOKEN_OTP_REJECTED_PROMPT`); sanitized emitted token prefix + `" [interrupted]"` for Tier 2 LLM | Avoids guessing heard syllable position without M26 `played_ms` and guarantees transactional clarity |
-| 2 | **Default `barge_in_allow_during_processing`** | `true` (interrupt even during Phase 1/2/first-token wait) vs `false` (only interrupt during `SPEAKING`) | **`true`** | Faster conversational responsiveness when user corrects themselves immediately after pausing |
-| 3 | **`generation_id` allocation for Turn N+1 after barge-in** | (a) Always advance `G+1 → G+2` vs (b) Reuse `G+1` if unused | **(a)** Always advance (`G+2`) | Eliminates any ambiguity between fence generation and Turn N+1 ack generation |
-| 4 | **Max concurrent detached cleanups cap** | `4` FIFO tracked detached cleanup workers per session (oldest force-cancelled beyond cap, spilling bounded close tasks to `provider._cleanup_tasks`) vs unbounded | **`4`** | Prevents pathological rapid barge-in spam from accumulating unbounded session tasks |
-| 5 | **WS JSON control event `response.cancel` vs VAD barge-in cooldown** | Separate (cooldown applies only to VAD barge-in) vs shared with `CancelRateLimiter` | **Separate** | Protects explicit Stop button responsiveness while still rate-limiting `response.cancel` spam |
-| 6 | **Where to handle `session.config.vad.barge_in_enabled`** | Strip & apply in `StreamingSession._handle_session_config()` vs add field to `EndpointingConfig` | Strip & apply in `StreamingSession` (keeping `EndpointingConfig` pure VAD math) | Cleaner separation between Silero endpointing and session-level barge-in policy; avoids needless LSTM resets |
-| 7 | **Goodbye-drain action on `response.cancel` / `otp_submitted`** | (a) Immediate `request_close(WS_CLOSE_NORMAL, reason, emit_ended=True)` vs (b) Strict no-op (let goodbye finish drain) | **(a)** for `response.cancel` / `otp_submitted` *(keeps `barge_in` and `new_turn` as strict no-op)* | Explicit Stop/OTP immediately ends draining audio without ever resurrecting a zombie WS |
+| 1 | **Interrupted Tier 1/TTS history text format** | **Approved & Implemented** | **(a)** Tier 1 mutations/auth preserve full deterministic outcome summary + `" [interrupted]"` (`otp_pending_guard` preserves `SPOKEN_OTP_REJECTED_PROMPT + " [interrupted]"`). Tier 2 LLM preserves only `sanitize_log_text(emitted_prefix) + " [interrupted]"`. Never estimate heard text from TCP/WS bytes. | Avoids guessing heard syllable position without M26 `played_ms` and guarantees transactional clarity |
+| 2 | **Default `barge_in_allow_during_processing`** | **Approved & Implemented** | **`true`** (interrupt during Phase 1, Phase 2, LLM first-token wait, and TTS startup with pre-CAS and post-CAS history reconciliation) | Faster conversational responsiveness when user corrects themselves immediately after pausing |
+| 3 | **`generation_id` allocation for Turn N+1 after barge-in** | **Approved & Implemented** | **(a)** Always advance interruption fence `G → G+1`, then allocate Turn N+1 as `G+2` (`advance_fence=not superseded_active`, keeping single advance `G → G+1` on direct overlapping `new_turn` for M23 L7 compatibility) | Eliminates ambiguity between fence generation and Turn N+1 ack generation |
+| 4 | **Max concurrent detached cleanups cap** | **Approved & Implemented** | **`4`** FIFO-tracked detached cleanup workers per session (oldest force-cancelled beyond cap, unstarted snapshots carried forward via `_detached_worker_snapshots`, stubborn closes spilled to provider `_cleanup_tasks` drained in both `ElevenLabsStreamingTTSProvider.close()` and `GroqResponseStreamer.close()`) | Prevents pathological rapid barge-in spam from accumulating unbounded session tasks |
+| 5 | **WS JSON control event `response.cancel` vs VAD barge-in cooldown** | **Approved & Implemented** | **Separate** (`CancelRateLimiter` gates only WS `response.cancel`; `BARGE_IN_COOLDOWN_MS` gates only VAD barge-in; explicit `cancel_active_response()` preserves `force_fence=True` while VAD barge-in keeps `force_fence=False`) | Protects explicit Stop button responsiveness while still rate-limiting `response.cancel` spam |
+| 6 | **Where to handle `session.config.vad.barge_in_enabled`** | **Approved & Implemented** | Strip, validate, and apply in `StreamingSession._handle_session_config()` (keeping `EndpointingConfig` pure VAD math; flag-only updates reset `BargeInGate` when toggled `False` without resetting Silero LSTM or active STT) | Cleaner separation between Silero endpointing and session-level barge-in policy; avoids needless LSTM resets |
+| 7 | **Goodbye-drain action on `response.cancel` / `otp_submitted`** | **Approved & Implemented** | **(a)** Immediate `request_close(WS_CLOSE_NORMAL, reason, emit_ended=True)` for client `response.cancel` (including `reason="barge_in"` / `"new_turn"`) and `otp_submitted` *(keeps `vad_barge_in` and `new_turn` as strict no-op; never reverts to `LISTENING` or resurrects deleted Redis session)* | Explicit Stop/OTP immediately ends draining audio without ever resurrecting a zombie WS |
 
 **Explicitly deferred work:**
 - **M26:** Browser `AudioWorklet`, Web Audio playback queue flush, 5 ms gain ramp, AEC tuning, and `metrics.playback_ack(playback_stopped)`.
@@ -526,3 +528,50 @@ All tests must be **100% offline and deterministic**, using `asyncio.Event` barr
 - **Phase-committed marker:** Track a boolean `phase2_committed` on `TurnCancellationToken` / `StreamingSession` (set after `outcome.committed` at `coordinator.py:801`) so `interrupt_active_response_nowait()` skips Stage 10's history patch during Phase 1/2 (leaving post-CAS reconciliation to `coordinator.py:798` and pre-CAS to `_execute_phase2_commit`) and sets `history_patch_scheduled=False` truthfully before Phase 2 returns.
 - **Non-blocking WS `response.cancel` plumbing:** Accept `wait_cleanup: bool = False` on `cancel_active_response()` (or route `handle_text_message()` at `session_manager.py:991` to `interrupt_active_response_nowait(..., force_fence=True, cancel_stt_and_vad=True)`) so WS `response.cancel` never blocks the receive loop on provider close per §E.8.
 - **Sequential `2.0 s + 1.0 s` cleanup spillover:** If one response token hits slow closes on both LLM (`<= 2.0 s`) and child TTS (`<= 1.0 s`), the `2.2 s`/`2.5 s` detached worker cap spills the remainder into `provider._cleanup_tasks`, drained on shutdown by both `ElevenLabsStreamingTTSProvider.close()` and `GroqResponseStreamer.close()`.
+
+---
+
+## Q. Gate 2 Implementation Record, Independent Review Ledger & Verification Evidence
+
+### Q.1 Implemented Files & Key Symbols (24 Unique Files: 19 Modified, 5 New)
+
+- **Config & VAD Gate (6 files):** `.env.example`, `backend/app/core/config.py` (6 `BARGE_IN_*` fields, `BARGE_IN_ENABLED=false` default, strict bool & bounds validation), `backend/app/services/streaming/vad/events.py` (`VADSpeechStartEvent.pending_probabilities`), `backend/app/services/streaming/vad/endpointing.py` (`_pending_probabilities` population/clearing; `EndpointingConfig` kept pure VAD math), `backend/app/services/streaming/vad/barge_in.py` *(new)* (`BargeInConfig`, `BargeInDecision`, `BargeInGate` with 3-band hysteresis, strict `int` & inverted-threshold checks, cooldown, per-gen dedup), `backend/app/services/streaming/vad/__init__.py`.
+- **Lifecycle, Provider Close Drain & Non-Blocking REST OTP (3 files):** `backend/app/services/streaming/lifecycle.py` (`ResponseHistoryContext`, `phase2_committed`, `history_patch_scheduled`, bounded independent `run_cleanups(per_callback_timeout=...)`, `BoundedDownlinkQueue.purge_stale_with_bytes()`, `ActiveStreamRegistry.cancel_session(..., wait_cleanup: bool = False)` with `inspect.signature` legacy guard), `backend/app/services/streaming/llm/groq_streamer.py` (bounded `2.0 s` `_cleanup_tasks` drain in `close()`), `backend/app/api/routes/auth.py` (`wait_cleanup=False` on verify & resend).
+- **History Contracts, Pre-CAS Stamping & CAS Patch (5 files):** `backend/app/contracts/agent_contracts.py` (`DeliveryStatus`, `ConversationTurn.delivery_status`, `response_id`), `backend/app/contracts/session_contracts.py` (`SessionState.append_turn`), `backend/app/orchestrator/state.py` (`StreamingTurnOutcome.history_pre_stamped`), `backend/app/orchestrator/nodes.py` (`INTERRUPTED_*`, `format_interrupted_assistant_text()`, `persist_session_state`), `backend/app/orchestrator/graph.py` (`_is_tier1_state()`, optional `response_id` on `run_streaming_turn_commit()`, atomic pre-CAS `cancelled_before_output` stamp, `patch_interrupted_response_history()` under mandatory `session_lock` + CAS without `downgrade_expired_auth()`).
+- **Streaming Integration & App Wiring (3 files):** `backend/app/services/streaming/llm/coordinator.py` (`patch_interrupted_history()`, `tts_token.attach_task(sender_task)`, Window C post-CAS reconciliation, synchronous Gap G4 TTS stop placed ABOVE `next_chunk_task` gather and `provider_gen.aclose()`, `llm.cancelled`/`tts.cancelled` logs), `backend/app/services/streaming/session_manager.py` (`_active_response_turn_id`, `_detached_cleanup_tasks` cap `4` + `_detached_worker_snapshots` + `_merge_unique_tokens()`, `schedule_interrupted_history_patch()` with Scenario 6 `before_audio` ordering, zero-await `interrupt_active_response_nowait()`, goodbye-drain matrix restricting suppression strictly to `resolved_source`, `_VALID_CANCEL_REASONS` validated prior to `CancelRateLimiter`, atomic `session.config.vad.barge_in_enabled` + `BargeInGate.reset("barge_in_disabled")`, `BargeInGate` evaluated before `_ensure_stt_session_started()`, `ws.stale_frame_dropped` DEBUG logs, bounded `0.5 s` STT cleanup in `cleanup()`), `backend/app/main.py` (`barge_in_config=BargeInConfig.from_settings(app_settings)`).
+- **Deterministic Offline Tests (4 new files, 39 tests):** `backend/tests/test_barge_in_gate.py`, `backend/tests/test_barge_in_races.py`, `backend/tests/test_barge_in_history_consistency.py`, `backend/tests/test_ws_barge_in_integration.py`.
+- **Documentation (3 files):** `docs/STREAMING_PROTOCOL.md` (v2.0 additive sync), `docs/milestones/25-full-duplex-barge-in-architecture-design.md`, `docs/PROJECT_STATUS.md`.
+- **Untouched Boundaries:** `0` files modified under `frontend/` (M26 untouched); `0` changes to `backend/requirements.txt`; protocol stays `v2.0` additive.
+
+### Q.2 Independent Gate 2 Code & Security Review Ledger
+
+- **Reviewer:** Fresh read-only `research` subagent `d7440f2b239d25fd5350aaa856b6e419` (`Role: "Independent M25 Gate 2 Code & Security Reviewer"`).
+- **Model Disclosure:** Invoked with `Model="pro"` (explicitly approved substitution; Claude Opus and Claude Sonnet were unavailable as selectable subagent models and were **not** used).
+- **Round 1 Verdict:** `ACTION REQUIRED` — `0 Critical / 0 High / 3 Medium / 3 Low`.
+- **Round 2 Final Verdict:** **`PASS`** — **`0 Critical / 0 High / 0 Medium / 1 Low`**.
+
+| ID | Round 1 Severity | File / Area | Summary | Gate 2 Remediation | Round 2 Status |
+|---|---|---|---|---|---|
+| `M25-G2-M1` | Medium | `session_manager.py:307-352` | Redundant outer `asyncio.wait` cancelled sibling/child cleanups when callback #1 stalled | Removed outer wait; delegated per-callback/child bounding to `TurnCancellationToken.run_cleanups()` + added `test_m25_g2_m1_response_token_snapshot_isolates_slow_cb_from_siblings_and_child` | **Closed** |
+| `M25-G2-M2` | Medium | `session_manager.py:667-670` | Goodbye-drain guard checked `reason in ("barge_in", "new_turn")`, blocking valid client `response.cancel` | Restricted guard to `if resolved_source in ("vad_barge_in", "new_turn"):` + added `test_m25_g2_m2_client_cancel_reasons_close_goodbye_drain` | **Closed** |
+| `M25-G2-M3` | Medium | `session_manager.py:384-486, 2705-2721` | Eagerly popped cleanup tokens could be skipped if detached worker was cancelled before first loop step | Added `_detached_worker_snapshots` + `_merge_unique_tokens()` carried forward on FIFO eviction and harvested in `cleanup()` + asserted `executed == 10` in `test_rapid_10x_barge_in_and_disconnect_zero_leaked_tasks` | **Closed** |
+| `Bonus Gap G4` | *(Caught by new test)* | `coordinator.py:1256-1297` | On raw `handoff_task.cancel()`, `await asyncio.gather(next_chunk_task)` blocked TTS cancel during slow SSE unwind | Moved synchronous `is_cancelled_exit` TTS stop block above `next_chunk_task` gather and `provider_gen.aclose()` + verified by `test_l1_raw_handoff_cancel_g4_ordering_and_connected_no_text` | **Verified Clean** |
+| `M25-G2-L1` | Low | New M25 test suite | Tighter isolation for raw G4 cancel, hanging provider `close()`, 10x cleanup count, rate-limiter independence | Added deterministic tests for all 4 areas (`test_l1_raw_handoff_cancel_g4_ordering_and_connected_no_text`, `test_l1_provider_close_force_cancels_hanging_cleanup_tasks`, `executed == 10`, `CancelRateLimiter` vs VAD) | **Substantially Closed** |
+| `M25-G2-L2` | Low | `barge_in.py:43-62` | Accepted non-`int` floats & silently clamped inverted thresholds | Enforced `not isinstance(..., int) or isinstance(..., bool)` in `validate()` and raised `ValueError` in `from_settings()` | **Closed** |
+| `M25-G2-L3` | Low | `session_manager.py:1523` | Unvalidated `response.cancel.reason` flowed into `session.ended.payload.reason` & logs | Added `_VALID_CANCEL_REASONS` allowlist check before `cancel_rate_limiter.allow()` + added allowlist test | **Closed** |
+| `M25-G2-R2-L1` | Low *(Round 2 note)* | Test isolation (non-blocking) | Optional extra isolations: TTS connected with 0 text sent (§I #3), full `uplink_queue -> EndpointingStateMachine` E2E test, and real `OrchestratorGraph` Window C pause | Accepted as non-blocking optional follow-up hardening | **Accepted (Low)** |
+
+### Q.3 Final Offline Verification Evidence (`ENABLE_LIVE_PROVIDER_TESTS` unset/`false`, zero live calls)
+
+| Verification Suite | Command | Result |
+|---|---|---|
+| M25 Focused Suite | `./.venv/bin/pytest -q tests/test_barge_in_gate.py tests/test_barge_in_races.py tests/test_barge_in_history_consistency.py tests/test_ws_barge_in_integration.py` | **`39 passed`** in `4.92s` |
+| Live-Provider Kill-Switch | `./.venv/bin/pytest -q tests/test_live_provider_gate.py` | **`17 passed`** in `0.20s` |
+| Live-Smoke Skip Audit | `./.venv/bin/pytest -q -k "live_smoke"` | **`6 skipped, 436 deselected`** in `0.47s` |
+| M19–M24 Streaming & Protocol (22 files) | Sequential `./.venv/bin/pytest -q ...` | **`271 passed, 4 skipped`** in `15.63s` |
+| Full Backend Regression | `./.venv/bin/pytest -q` | **`436 passed, 6 skipped`** in `40.17s` |
+| Frontend Regression | `npm test -- --run` (from `frontend/`) | **`24 passed (24)`** in `1.07s` |
+| Diff/Secret/Scope Hygiene | `git diff --check`, secret scans (tracked + untracked), scope check | `DIFF_CHECK=OK`, `SECRET_SCAN=CLEAN`, `0` frontend/`requirements.txt`/`.env`/ONNX changes, all 5 default feature flags `False` |
+
+- **Pre-Implementation Backup:** `m25_gate2_pre_impl_backup_20261225T124153Z.tar.gz` (19 files, `109,154` bytes, SHA-256 `891adad174ced1558c343b5c7806919573b43159df6825d33bb68bbd1f9a58f1`).
+- **Git Status:** 6 dependency-ordered **local** Conventional Commits created on `main` above `ad49bb2593dd93df327178ff7c8ac4345668e514` (**NOT pushed to GitHub**).
