@@ -174,6 +174,14 @@ class Settings(BaseSettings):
     tts_max_total_chars: int = 1500
     tts_emit_alignment: bool = False
 
+    # Full-Duplex Barge-In & Cancellation (VoiceCare v2 M25 — opt-in fail-safe default)
+    barge_in_enabled: bool = False
+    barge_in_allow_during_processing: bool = True
+    barge_in_speech_threshold: float = 0.65
+    barge_in_min_speech_ms: int = 160
+    barge_in_cooldown_ms: int = 250
+    barge_in_history_patch_enabled: bool = True
+
     # Live Provider Verification Kill-Switch (MUST remain false by default)
     enable_live_provider_tests: bool = False
 
@@ -191,6 +199,28 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_tts_emit_alignment_switch(cls, value: Any) -> bool:
         return parse_strict_bool_switch(value, var_name="TTS_EMIT_ALIGNMENT")
+
+    @field_validator("barge_in_enabled", mode="before")
+    @classmethod
+    def _validate_barge_in_enabled_switch(cls, value: Any) -> bool:
+        return parse_strict_bool_switch(value, var_name="BARGE_IN_ENABLED")
+
+    @field_validator("barge_in_allow_during_processing", mode="before")
+    @classmethod
+    def _validate_barge_in_allow_during_processing_switch(cls, value: Any) -> bool:
+        return parse_strict_bool_switch(value, var_name="BARGE_IN_ALLOW_DURING_PROCESSING")
+
+    @field_validator("barge_in_history_patch_enabled", mode="before")
+    @classmethod
+    def _validate_barge_in_history_patch_enabled_switch(cls, value: Any) -> bool:
+        return parse_strict_bool_switch(value, var_name="BARGE_IN_HISTORY_PATCH_ENABLED")
+
+    @field_validator("barge_in_min_speech_ms", "barge_in_cooldown_ms", "barge_in_speech_threshold", mode="before")
+    @classmethod
+    def _reject_bool_for_barge_in_numbers(cls, value: Any, info: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(f"{info.field_name.upper()} must be a numeric value, not a boolean.")
+        return value
 
     @field_validator("enable_live_provider_tests", mode="before")
     @classmethod
@@ -433,6 +463,21 @@ class Settings(BaseSettings):
             raise RuntimeError(
                 "TTS clause bounds must satisfy min_sentence <= first_clause <= subsequent_clause <= max_clause <= max_total."
             )
+
+        if not math.isfinite(self.barge_in_speech_threshold) or not (
+            0.0 < self.barge_in_speech_threshold <= 1.0
+        ):
+            raise RuntimeError(
+                "BARGE_IN_SPEECH_THRESHOLD must be a finite number in (0.0, 1.0]."
+            )
+        if self.barge_in_speech_threshold < self.vad_neg_threshold:
+            raise RuntimeError(
+                "BARGE_IN_SPEECH_THRESHOLD must be >= VAD_NEG_THRESHOLD."
+            )
+        if not (32 <= self.barge_in_min_speech_ms <= 2000):
+            raise RuntimeError("BARGE_IN_MIN_SPEECH_MS must be in [32, 2000].")
+        if not (0 <= self.barge_in_cooldown_ms <= 5000):
+            raise RuntimeError("BARGE_IN_COOLDOWN_MS must be in [0, 5000].")
 
         if self.is_production:
             if self.enable_live_provider_tests:

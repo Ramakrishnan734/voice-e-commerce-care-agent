@@ -1,5 +1,10 @@
 """Local CPU Silero VAD v6.3 ONNX & endpointing package for VoiceCare v2."""
 
+from app.services.streaming.vad.barge_in import (
+    BargeInConfig,
+    BargeInDecision,
+    BargeInGate,
+)
 from app.services.streaming.vad.base import (
     MockVADEngine,
     MockVADSessionState,
@@ -39,6 +44,9 @@ from app.services.streaming.vad.silero_onnx import (
 )
 
 __all__ = [
+    "BargeInConfig",
+    "BargeInDecision",
+    "BargeInGate",
     "EndpointingConfig",
     "EndpointingStateMachine",
     "MockVADEngine",

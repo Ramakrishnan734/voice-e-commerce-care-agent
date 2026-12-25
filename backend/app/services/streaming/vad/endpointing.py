@@ -137,6 +137,7 @@ class EndpointingStateMachine:
 
         self._state: VADState = VADState.IDLE
         self._pending_windows: list[PCM16Window] = []
+        self._pending_probabilities: list[float] = []
         self._pending_speech_ms: float = 0.0
         self._pending_onset_frame_seq: int = 0
         self._speech_duration_ms: float = 0.0
@@ -178,6 +179,7 @@ class EndpointingStateMachine:
 
     def _clear_utterance_counters(self) -> None:
         self._pending_windows.clear()
+        self._pending_probabilities.clear()
         self._pending_speech_ms = 0.0
         self._pending_onset_frame_seq = 0
         self._speech_duration_ms = 0.0
@@ -251,6 +253,7 @@ class EndpointingStateMachine:
             if prob >= cfg.speech_threshold:
                 self._state = VADState.PENDING_SPEECH
                 self._pending_windows = [win]
+                self._pending_probabilities = [prob]
                 self._pending_speech_ms = dur
                 self._pending_onset_frame_seq = win.frame_seq
                 self._onset_perf_ts = time.perf_counter()
@@ -269,6 +272,7 @@ class EndpointingStateMachine:
         if self._state == VADState.PENDING_SPEECH:
             if prob >= cfg.neg_threshold:
                 self._pending_windows.append(win)
+                self._pending_probabilities.append(prob)
                 self._pending_speech_ms += dur
                 if self._pending_speech_ms >= cfg.min_speech_ms:
                     out.append(self._confirm_speech_start(prob, inference_ms))
@@ -278,6 +282,7 @@ class EndpointingStateMachine:
                     self._framer.push_preroll(pending)
                 self._framer.push_preroll(win)
                 self._pending_windows.clear()
+                self._pending_probabilities.clear()
                 self._pending_speech_ms = 0.0
                 self._pending_onset_frame_seq = 0
                 self._onset_perf_ts = 0.0
@@ -359,9 +364,11 @@ class EndpointingStateMachine:
         combined = tuple(w.pcm_bytes for w in preroll_items) + tuple(
             w.pcm_bytes for w in self._pending_windows
         )
+        pending_probs = tuple(self._pending_probabilities)
         onset_seq = self._pending_onset_frame_seq
         speech_ms = self._pending_speech_ms
         self._pending_windows.clear()
+        self._pending_probabilities.clear()
         self._pending_speech_ms = 0.0
         self._pending_onset_frame_seq = 0
         self._speech_duration_ms = speech_ms
@@ -374,6 +381,7 @@ class EndpointingStateMachine:
             vad_onset_ms=self._elapsed_ms(),
             preroll_pcm=combined,
             inference_ms=inference_ms,
+            pending_probabilities=pending_probs,
         )
 
     def _finalize_utterance(

@@ -36,6 +36,7 @@ class VADSpeechStartEvent:
     preroll_pcm: tuple[bytes, ...]
     inference_ms: float
     event_type: Literal["vad.speech_start"] = "vad.speech_start"
+    pending_probabilities: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
