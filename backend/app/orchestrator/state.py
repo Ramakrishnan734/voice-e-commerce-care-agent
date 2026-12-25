@@ -35,6 +35,7 @@ class StreamingTurnOutcome(BaseModel):
     state_version: Optional[int] = None
     is_authenticated: bool = False
     superseded_reason: Optional[str] = None
+    history_pre_stamped: bool = False
     latency_ms: dict[str, float] = Field(default_factory=dict)
 
 
@@ -49,7 +50,10 @@ class OrchestratorGraphState(TypedDict, total=False):
     resumed_from_auth: bool
     auth_prefix: str
     agent_output: AgentOutput
+    response_id: Optional[str]
     response_text: str
+    history_assistant_text: str
+    assistant_delivery_status: str
     intent: str
     sub_action: Optional[str]
     action_performed: Optional[str]

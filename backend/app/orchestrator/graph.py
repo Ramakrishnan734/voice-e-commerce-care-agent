@@ -4,13 +4,19 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 import time
-from typing import Optional
+from typing import Literal, Optional
 
 import anyio
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.auth_agent import AuthAgent
-from app.contracts.agent_contracts import AgentError, AgentOutput, BaseSubAgent, ExtractedEntities
+from app.contracts.agent_contracts import (
+    AgentError,
+    AgentOutput,
+    BaseSubAgent,
+    DeliveryStatus,
+    ExtractedEntities,
+)
 from app.core.config import Settings
 from app.core.logging import set_session_id
 from app.orchestrator.intent_classifier import IntentClassifier
@@ -21,20 +27,62 @@ from app.orchestrator.nodes import (
     apply_auth_update,
     determine_route,
     downgrade_expired_auth,
+    format_interrupted_assistant_text,
 )
 from app.orchestrator.state import OrchestratorGraphState, OrchestratorResult, StreamingTurnOutcome
 from app.services.otp import OTPDeliveryService
 from app.services.session_store import (
     RedisSessionStore,
+    SessionLockTimeoutError,
     SessionNotFoundError,
+    SessionStoreError,
     SessionVersionConflictError,
 )
 from app.services.streaming.lifecycle import TurnCancellationToken
-from app.services.streaming.protocol import validate_optimistic_commit
+from app.services.streaming.protocol import (
+    TIER1_DETERMINISTIC_SUB_ACTIONS,
+    resolve_effective_response_mode,
+    validate_optimistic_commit,
+)
 
 logger = logging.getLogger(__name__)
 
 _DOMAIN_INTENTS = frozenset({"order", "complaint", "refund"})
+_TIER1_MUTATION_ACTIONS = TIER1_DETERMINISTIC_SUB_ACTIONS | frozenset({"raise", "create"})
+
+
+def _is_tier1_state(route: str, state: OrchestratorGraphState) -> bool:
+    """Classify whether a committed Phase 2 state is Tier 1 deterministic (matches GroundingPolicyEvaluator)."""
+    if state.get("session_ended"):
+        return True
+    if state.get("resumed_from_auth") or route in (
+        "auth",
+        "auth_required",
+        "otp_pending_guard",
+        "goodbye",
+    ):
+        return True
+    status = str(state.get("status") or "")
+    if status == "clarification_limit":
+        return True
+    raw_sub = str(state.get("sub_action") or "").strip().lower()
+    canonical_action = str(state.get("action_performed") or "").strip().lower()
+    if raw_sub in _TIER1_MUTATION_ACTIONS or canonical_action in _TIER1_MUTATION_ACTIONS:
+        return True
+    intent = str(state.get("intent") or "")
+    if route == "fallback" or intent in ("clarify", "out_of_scope"):
+        if intent == "auth":
+            return True
+        return status not in ("needs_clarification", "out_of_scope")
+    effective = resolve_effective_response_mode(
+        requested_mode="llm_stream",
+        route=route,
+        intent=intent,
+        sub_action=canonical_action or raw_sub or None,
+        agent_name=str(state.get("agent_name") or ""),
+        status=status,
+    )
+    return effective == "deterministic"
 
 
 class OrchestratorGraph:
@@ -176,6 +224,7 @@ class OrchestratorGraph:
         transcript: str,
         *,
         cancel_token: TurnCancellationToken,
+        response_id: Optional[str] = None,
     ) -> StreamingTurnOutcome:
         """Execute Phase 1 (unlocked classify) and Phase 2 (short shielded CAS commit)."""
         set_session_id(session_id)
@@ -283,6 +332,7 @@ class OrchestratorGraph:
                     "session_state": latest,
                     "classification": classification,
                     "route": route,
+                    "response_id": response_id,
                     "resumed_from_auth": False,
                     "auth_prefix": "",
                     "session_ended": False,
@@ -311,6 +361,20 @@ class OrchestratorGraph:
                     state.update(await self._nodes.goodbye_node(state))
                 else:
                     state.update(await self._nodes.fallback_node(state))
+
+                # Pre-CAS atomic cancellation reconciliation (M25 H2 / D1 / D2):
+                # Sub-agent DB/OTP outcome is preserved untouched; only history metadata is stamped.
+                history_pre_stamped = False
+                if cancel_token.is_cancelled and not state.get("session_ended"):
+                    is_otp_guard = route == "otp_pending_guard"
+                    is_tier1 = _is_tier1_state(route, state)
+                    state["history_assistant_text"] = format_interrupted_assistant_text(
+                        is_tier1_policy=is_tier1,
+                        is_otp_pending_guard=is_otp_guard,
+                        base_text=str(state.get("response_text") or ""),
+                    )
+                    state["assistant_delivery_status"] = "cancelled_before_output"
+                    history_pre_stamped = True
 
                 try:
                     persist_patch = await self._nodes.persist_session_state(
@@ -359,6 +423,7 @@ class OrchestratorGraph:
                     resumed_from_auth=bool(state.get("resumed_from_auth", False)),
                     state_version=None if session_ended else committed_session.state_version,
                     is_authenticated=committed_session.auth.is_valid_otp_session(),
+                    history_pre_stamped=history_pre_stamped,
                     latency_ms=final_latencies,
                 )
 
@@ -377,6 +442,76 @@ class OrchestratorGraph:
         if cancelled_externally and not cancel_token.is_cancelled:
             raise asyncio.CancelledError
         return outcome
+
+    async def patch_interrupted_response_history(
+        self,
+        *,
+        session_id: str,
+        response_id: Optional[str],
+        delivery_status: Literal["interrupted", "cancelled_before_output"],
+        patched_content: str,
+        lock_wait_timeout: float = 0.3,
+    ) -> str:
+        """Response-ID-anchored CAS history patch under mandatory `session_lock`.
+
+        Never mutates `turn_count`, `auth`, `context`, or `last_agent_result`, and never
+        calls `downgrade_expired_auth()`. Returns an outcome label and never raises.
+        """
+        prefix_chars = len(patched_content)
+
+        def _log_outcome(outcome: str) -> str:
+            logger.info(
+                "History interruption patch completed",
+                extra={
+                    "event": "history.interruption_patched",
+                    "data": {
+                        "response_id": response_id,
+                        "delivery_status": delivery_status,
+                        "prefix_chars": prefix_chars,
+                        "outcome": outcome,
+                    },
+                },
+            )
+            return outcome
+
+        if not response_id:
+            return _log_outcome("skipped_missing")
+
+        try:
+            async with self._session_store.session_lock(
+                session_id,
+                ttl_seconds=5,
+                wait_timeout=lock_wait_timeout,
+            ):
+                latest = await self._session_store.get_session(session_id)
+                if latest is None or latest.status == "ended":
+                    return _log_outcome("skipped_ended")
+
+                target_turn = None
+                for turn in reversed(latest.conversation_history):
+                    if turn.role == "assistant" and turn.response_id == response_id:
+                        target_turn = turn
+                        break
+                if target_turn is None:
+                    return _log_outcome("skipped_missing")
+                if target_turn.delivery_status != "completed":
+                    return _log_outcome("skipped_already_patched")
+
+                typed_status: DeliveryStatus = delivery_status
+                target_turn.content = patched_content
+                target_turn.delivery_status = typed_status
+
+                await self._session_store.save_session_cas(
+                    latest,
+                    expected_version=latest.state_version,
+                )
+                return _log_outcome("patched")
+        except SessionNotFoundError:
+            return _log_outcome("skipped_ended")
+        except SessionVersionConflictError:
+            return _log_outcome("cas_conflict")
+        except (SessionLockTimeoutError, SessionStoreError):
+            return _log_outcome("timeout")
 
     async def verify_otp_for_session(
         self,

@@ -31,6 +31,53 @@ SPOKEN_OTP_REJECTED_PROMPT = (
     "For your security, please enter the 6-digit verification code using the keypad on your screen."
 )
 
+INTERRUPTED_SUFFIX = " [interrupted]"
+INTERRUPTED_BEFORE_SPEECH_TEXT = "[interrupted before speech]"
+INTERRUPTED_BEFORE_AUDIO_TEXT = "[interrupted before audio]"
+
+
+def format_interrupted_assistant_text(
+    *,
+    is_tier1_policy: bool,
+    is_otp_pending_guard: bool = False,
+    base_text: str = "",
+    emitted_prefix: str = "",
+    before_audio: bool = False,
+    audio_chunks_sent: int = 0,
+) -> str:
+    """Format interrupted assistant conversation-history text per M25 D1 and §H.2–H.4.
+
+    Never estimates heard text from TCP/WebSocket byte ratios.
+    """
+    if is_otp_pending_guard:
+        if SPOKEN_OTP_REJECTED_PROMPT.endswith(INTERRUPTED_SUFFIX):
+            return SPOKEN_OTP_REJECTED_PROMPT
+        return f"{SPOKEN_OTP_REJECTED_PROMPT}{INTERRUPTED_SUFFIX}"
+
+    if is_tier1_policy:
+        cleaned_base = (base_text or "").rstrip()
+        if not cleaned_base:
+            return INTERRUPTED_BEFORE_SPEECH_TEXT
+        if cleaned_base.endswith(INTERRUPTED_SUFFIX):
+            return cleaned_base
+        return f"{cleaned_base}{INTERRUPTED_SUFFIX}"
+
+    # Tier 2 read-only: preserve sanitized emitted token prefix only.
+    sanitized_prefix = sanitize_log_text(emitted_prefix or "").strip()
+    if sanitized_prefix:
+        if sanitized_prefix.endswith(INTERRUPTED_SUFFIX):
+            return sanitized_prefix
+        return f"{sanitized_prefix}{INTERRUPTED_SUFFIX}"
+    if before_audio:
+        return INTERRUPTED_BEFORE_AUDIO_TEXT
+    if audio_chunks_sent > 0:
+        sanitized_base = sanitize_log_text(base_text or "").strip()
+        if sanitized_base:
+            if sanitized_base.endswith(INTERRUPTED_SUFFIX):
+                return sanitized_base
+            return f"{sanitized_base}{INTERRUPTED_SUFFIX}"
+    return INTERRUPTED_BEFORE_SPEECH_TEXT
+
 
 def _default_sub_action(intent: str, entities: ExtractedEntities) -> str:
     """Return a sensible default sub_action when the LLM leaves it unset."""
@@ -731,10 +778,14 @@ class OrchestratorNodes:
                 scrubbed_user = "[Spoken input ignored while verification code is pending]"
             else:
                 scrubbed_user = sanitize_log_text(state["user_transcript"])
+            assistant_text = state.get("history_assistant_text") or state["response_text"]
+            delivery_status = state.get("assistant_delivery_status") or "completed"
             session_state.append_turn(
                 scrubbed_user,
-                state["response_text"],
+                assistant_text,
                 max_messages=self._settings.max_history_messages,
+                assistant_delivery_status=delivery_status,  # type: ignore[arg-type]
+                response_id=state.get("response_id"),
             )
             if expected_cas_version is not None:
                 await self._session_store.save_session_cas(

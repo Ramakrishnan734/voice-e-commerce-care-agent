@@ -65,11 +65,16 @@ class AuthContext(BaseModel):
         return current < self.auth_expires_at
 
 
+DeliveryStatus = Literal["completed", "interrupted", "cancelled_before_output"]
+
+
 class ConversationTurn(BaseModel):
     """Single message turn in the rolling conversation window."""
 
     role: Literal["user", "assistant"]
     content: str
+    delivery_status: DeliveryStatus = "completed"
+    response_id: Optional[str] = None
 
 
 class ConversationContextSnapshot(BaseModel):

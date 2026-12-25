@@ -11,6 +11,7 @@ from app.contracts.agent_contracts import (
     AuthStage,
     ConversationContextSnapshot,
     ConversationTurn,
+    DeliveryStatus,
     OTPChallengeSnapshot,
 )
 
@@ -103,10 +104,25 @@ class SessionState(BaseModel):
         if order_id not in self.context.mentioned_order_ids:
             self.context.mentioned_order_ids.append(order_id)
 
-    def append_turn(self, user_text: str, assistant_text: str, max_messages: int = 10) -> None:
+    def append_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        max_messages: int = 10,
+        *,
+        assistant_delivery_status: DeliveryStatus = "completed",
+        response_id: Optional[str] = None,
+    ) -> None:
         """Append one user+assistant exchange and keep only the latest `max_messages`."""
         self.conversation_history.append(ConversationTurn(role="user", content=user_text))
-        self.conversation_history.append(ConversationTurn(role="assistant", content=assistant_text))
+        self.conversation_history.append(
+            ConversationTurn(
+                role="assistant",
+                content=assistant_text,
+                delivery_status=assistant_delivery_status,
+                response_id=response_id,
+            )
+        )
         if max_messages > 0 and len(self.conversation_history) > max_messages:
             self.conversation_history = self.conversation_history[-max_messages:]
         self.turn_count += 1
