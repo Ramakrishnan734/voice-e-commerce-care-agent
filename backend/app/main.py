@@ -45,7 +45,12 @@ from app.services.streaming.tts import (
     TTSProviderRouter,
     create_tts_provider_router,
 )
-from app.services.streaming.vad import EndpointingConfig, SileroONNXVADEngine, VADEngine
+from app.services.streaming.vad import (
+    BargeInConfig,
+    EndpointingConfig,
+    SileroONNXVADEngine,
+    VADEngine,
+)
 from app.services.stt import GroqWhisperSTTService, create_stt_service
 from app.services.tts import create_tts_service
 
@@ -174,6 +179,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             response_coordinator=response_coordinator,
             vad_engine=vad_engine,
             vad_config=vad_config,
+            barge_in_config=BargeInConfig.from_settings(app_settings),
             max_binary_payload_bytes=app_settings.ws_max_binary_payload_bytes,
             max_json_message_bytes=app_settings.ws_max_json_message_bytes,
             uplink_queue_size=app_settings.ws_uplink_queue_size,

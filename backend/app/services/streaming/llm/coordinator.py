@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+import inspect
 import logging
 import time
 from typing import TYPE_CHECKING, Any, Optional
@@ -12,7 +13,11 @@ from app.core.config import Settings
 from app.core.logging import set_stream_context
 from app.orchestrator.graph import OrchestratorGraph
 from app.services.session_store import SessionLockTimeoutError, SessionStoreError
-from app.services.streaming.lifecycle import StreamLifecycleState, TurnCancellationToken
+from app.services.streaming.lifecycle import (
+    ResponseHistoryContext,
+    StreamLifecycleState,
+    TurnCancellationToken,
+)
 from app.services.streaming.llm.base import StreamingLLMProvider
 from app.services.streaming.llm.events import StreamingLLMError
 from app.services.streaming.llm.grounding import (
@@ -170,6 +175,27 @@ class StreamingResponseCoordinator:
             self._llm_provider.model_name
             if self._llm_provider is not None and self.is_llm_streaming_ready
             else None
+        )
+
+    async def patch_interrupted_history(
+        self,
+        *,
+        session_id: str,
+        response_id: Optional[str],
+        delivery_status: str,
+        patched_content: str,
+        lock_wait_timeout: float = 0.3,
+    ) -> str:
+        """Delegate response-ID-anchored CAS history patching to the orchestrator if supported."""
+        patch_fn = getattr(self._orchestrator, "patch_interrupted_response_history", None)
+        if not callable(patch_fn):
+            return "skipped_missing"
+        return await patch_fn(
+            session_id=session_id,
+            response_id=response_id,
+            delivery_status=delivery_status,
+            patched_content=patched_content,
+            lock_wait_timeout=lock_wait_timeout,
         )
 
     def _is_active(self, session: "StreamingSession", token: TurnCancellationToken) -> bool:
@@ -439,6 +465,8 @@ class StreamingResponseCoordinator:
             state.chunks_sent += 1
             state.total_bytes += len(framed.payload)
             state.audio_duration_ms = framer.audio_duration_ms
+            if parent_token.history_context is not None:
+                parent_token.history_context.audio_chunks_sent += 1
             return True
 
         async def _clause_sender(initial_clause: str) -> None:
@@ -446,6 +474,8 @@ class StreamingResponseCoordinator:
                 if not self._is_active(session, tts_token):
                     return
                 state.clauses_sent_to_provider += 1
+                if parent_token.history_context is not None:
+                    parent_token.history_context.tts_clauses_sent += 1
                 await tts_session.send_text(initial_clause, flush=True)
                 while self._is_active(session, tts_token):
                     ok, clause, reason = await _get_clause_or_stop(
@@ -464,6 +494,8 @@ class StreamingResponseCoordinator:
                     if not clause.strip():
                         continue
                     state.clauses_sent_to_provider += 1
+                    if parent_token.history_context is not None:
+                        parent_token.history_context.tts_clauses_sent += 1
                     await tts_session.send_text(clause, flush=False)
             except asyncio.CancelledError:
                 raise
@@ -499,6 +531,8 @@ class StreamingResponseCoordinator:
                 _clause_sender(first_clause),
                 name=f"tts-send-{session.session_id}-{response_id}",
             )
+            tts_state_token = tts_token
+            tts_state_token.attach_task(sender_task)
             last_chunk_idx = 0
             ev_iter = tts_session.events()
             try:
@@ -594,6 +628,21 @@ class StreamingResponseCoordinator:
             tts_token.cancel("tts_upstream_error")
         finally:
             tts_stopped_event.set()
+            if tts_token.is_cancelled or parent_token.is_cancelled:
+                logger.info(
+                    "Streaming TTS cancelled",
+                    extra={
+                        "event": "tts.cancelled",
+                        "data": {
+                            "generation_id": tts_token.generation_id,
+                            "response_id": response_id,
+                            "provider": route.provider_name,
+                            "chunks_sent": state.chunks_sent,
+                            "bytes_sent": state.total_bytes,
+                            "reason": tts_token.reason or parent_token.reason or "cancelled",
+                        },
+                    },
+                )
             if sender_task is not None and not sender_task.done():
                 sender_task.cancel()
                 with anyio.move_on_after(0.5, shield=True):
@@ -754,11 +803,27 @@ class StreamingResponseCoordinator:
 
         # Phase 1 + Phase 2 split-lock commit (uses internal raw_text for spoken mobile OTP auth).
         try:
-            outcome = await self._orchestrator.run_streaming_turn_commit(
-                session.session_id,
-                handoff.orchestrator_text,
-                cancel_token=token,
+            commit_fn = self._orchestrator.run_streaming_turn_commit
+            try:
+                commit_params = inspect.signature(commit_fn).parameters
+            except (TypeError, ValueError):
+                commit_params = {}
+            accepts_response_id = "response_id" in commit_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in commit_params.values()
             )
+            if accepts_response_id:
+                outcome = await commit_fn(
+                    session.session_id,
+                    handoff.orchestrator_text,
+                    cancel_token=token,
+                    response_id=response_id,
+                )
+            else:
+                outcome = await commit_fn(
+                    session.session_id,
+                    handoff.orchestrator_text,
+                    cancel_token=token,
+                )
         except SessionLockTimeoutError:
             if self._is_active(session, token):
                 session.send_control_event(
@@ -794,8 +859,39 @@ class StreamingResponseCoordinator:
         except asyncio.CancelledError:
             raise
 
-        # If cancelled while committing, response.interrupted was already emitted by canceller.
+        # Attach phase2_committed and intrinsic Tier 1/2 history context immediately after CAS commit.
+        if outcome.committed and outcome.result is not None:
+            intrinsic_decision = self._policy_evaluator.evaluate(
+                "llm_stream",
+                outcome,
+                streaming_llm_enabled=True,
+                provider_configured=True,
+            )
+            token.history_context = ResponseHistoryContext(
+                response_id=response_id,
+                is_tier1_policy=(intrinsic_decision.tier == "tier1_deterministic"),
+                is_otp_pending_guard=(outcome.route == "otp_pending_guard"),
+                deterministic_text=outcome.result.response_text,
+                session_ended=outcome.result.session_ended,
+            )
+            token.phase2_committed = True
+
+        # Window C post-CAS reconciliation: if cancelled during shielded Phase 2 commit and not
+        # already pre-stamped atomically pre-CAS, schedule the detached CAS history patch now.
         if not self._is_active(session, token):
+            if (
+                outcome.committed
+                and outcome.result is not None
+                and not outcome.result.session_ended
+                and not outcome.history_pre_stamped
+                and not token.history_patch_scheduled
+            ):
+                schedule_fn = getattr(session, "schedule_interrupted_history_patch", None)
+                if callable(schedule_fn):
+                    token.history_patch_scheduled = schedule_fn(
+                        token=token,
+                        delivery_status="cancelled_before_output",
+                    )
             return
 
         if not outcome.committed or outcome.result is None:
@@ -891,6 +987,8 @@ class StreamingResponseCoordinator:
                     fenced=False,
                     cancel_token=token,
                 )
+                if token.history_context is not None and self._is_active(session, token):
+                    token.history_context.llm_completed = True
             if result.session_ended:
                 # Split lockout from token detachment and share one deadline (M24-H7).
                 session.begin_goodbye_drain(token)
@@ -932,6 +1030,8 @@ class StreamingResponseCoordinator:
                     started_at=started,
                     language=handoff.language,
                 )
+            if token.history_context is not None and self._is_active(session, token):
+                token.history_context.response_completed = True
             return
 
         # Tier 2 — Grounded token streaming (optionally overlapped with dual-task streaming TTS)
@@ -1066,6 +1166,8 @@ class StreamingResponseCoordinator:
                     if ttft_ms is None:
                         ttft_ms = round((time.perf_counter() - stream_started) * 1000.0, 2)
                     accumulated_parts.append(san_res.emit_text)
+                    if token.history_context is not None:
+                        token.history_context.emitted_parts.append(san_res.emit_text)
                     token_index += 1
                     if (
                         clause_buffer is not None
@@ -1106,6 +1208,8 @@ class StreamingResponseCoordinator:
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - stream_started) * 1000.0, 2)
                         accumulated_parts.append(tail_res.emit_text)
+                        if token.history_context is not None:
+                            token.history_context.emitted_parts.append(tail_res.emit_text)
                         token_index += 1
                         if (
                             clause_buffer is not None
@@ -1150,6 +1254,29 @@ class StreamingResponseCoordinator:
                 },
             )
         finally:
+            is_cancelled_exit = handoff_cancelled or not self._is_active(session, token)
+            # Gap G4 / M25-M3: synchronously stop TTS token, signal sender stop, and cancel
+            # consumer task BEFORE awaiting next_chunk_task (provider_gen.__anext__) or
+            # provider_gen.aclose() so a slow SSE unwind/close can never delay TTS stop.
+            if is_cancelled_exit:
+                if tts_stopped_event is not None:
+                    tts_stopped_event.set()
+                if tts_state is not None:
+                    tts_state.tts_token.cancel(token.reason or "cancelled")
+                if tts_consumer_task is not None and not tts_consumer_task.done():
+                    tts_consumer_task.cancel()
+                logger.info(
+                    "Streaming LLM cancelled",
+                    extra={
+                        "event": "llm.cancelled",
+                        "data": {
+                            "generation_id": token.generation_id,
+                            "response_id": response_id,
+                            "tokens_emitted": token_index,
+                            "reason": token.reason or "cancelled",
+                        },
+                    },
+                )
             if next_chunk_task is not None and not next_chunk_task.done():
                 next_chunk_task.cancel()
                 await asyncio.gather(next_chunk_task, return_exceptions=True)
@@ -1163,17 +1290,10 @@ class StreamingResponseCoordinator:
                     "Failed closing LLM provider generator",
                     extra={"event": "llm.generator_close_error", "data": {"error_type": type(exc).__name__}},
                 )
-            if handoff_cancelled or not self._is_active(session, token):
-                if tts_stopped_event is not None:
-                    tts_stopped_event.set()
-                if tts_state is not None:
-                    tts_state.tts_token.cancel(token.reason or "cancelled")
-                if tts_consumer_task is not None:
-                    if not tts_consumer_task.done():
-                        tts_consumer_task.cancel()
-                    with anyio.move_on_after(0.8, shield=True):
-                        await asyncio.gather(tts_consumer_task, return_exceptions=True)
-                    tts_consumer_task = None
+            if is_cancelled_exit and tts_consumer_task is not None:
+                with anyio.move_on_after(0.8, shield=True):
+                    await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                tts_consumer_task = None
 
         if not self._is_active(session, token):
             return
@@ -1252,6 +1372,8 @@ class StreamingResponseCoordinator:
             fenced=False,
             cancel_token=token,
         )
+        if token.history_context is not None and self._is_active(session, token):
+            token.history_context.llm_completed = True
 
         # Always await TTS completion before returning so _run_response_turn finally stays safe (M24-M1).
         if case_a_retry and tts_route is not None:
@@ -1297,3 +1419,5 @@ class StreamingResponseCoordinator:
                 response_id=response_id,
                 started_at=started,
             )
+        if token.history_context is not None and self._is_active(session, token):
+            token.history_context.response_completed = True

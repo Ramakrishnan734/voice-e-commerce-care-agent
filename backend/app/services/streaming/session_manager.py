@@ -1,6 +1,7 @@
 """WebSocket streaming session lifecycle, framing dispatch, backpressure, and cleanup."""
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable
 import logging
 import time
@@ -9,6 +10,7 @@ from typing import Any, Optional, Protocol
 import anyio
 
 from app.core.logging import clear_request_context, set_stream_context
+from app.orchestrator.nodes import format_interrupted_assistant_text
 from app.services.session_store import RedisSessionStore, SessionStoreError
 from app.services.streaming.lifecycle import (
     ActiveStreamRegistry,
@@ -61,12 +63,15 @@ from app.services.streaming.tts.events import (
 )
 from app.services.streaming.tts.router import TTSProviderRouter, TTSRouteDecision
 from app.services.streaming.vad import (
+    BargeInConfig,
+    BargeInGate,
     EndpointingConfig,
     EndpointingStateMachine,
     VADAudioRejectedEvent,
     VADEngine,
     VADErrorEvent,
     VADEvent,
+    VADResetEvent,
     VADSpeechContinueEvent,
     VADSpeechEndEvent,
     VADSpeechStartEvent,
@@ -74,9 +79,16 @@ from app.services.streaming.vad import (
 
 logger = logging.getLogger(__name__)
 
+_DETACHED_PER_TOKEN_TIMEOUT_SECONDS = 2.2
+_DETACHED_WORKER_TIMEOUT_SECONDS = 2.5
+_MAX_DETACHED_CLEANUP_WORKERS = 4
+
 _VALID_RESPONSE_MODES = frozenset({"llm_stream", "deterministic"})
 _VALID_PLAYBACK_ACK_EVENTS = frozenset(
     {"first_audio_played", "playback_stopped", "playback_ended"}
+)
+_VALID_CANCEL_REASONS = frozenset(
+    {"user_stop", "barge_in", "otp_submit", "new_turn"}
 )
 
 
@@ -105,6 +117,8 @@ class StreamingSession:
         response_coordinator: Optional[Any] = None,
         vad_engine: Optional[VADEngine] = None,
         vad_config: Optional[EndpointingConfig] = None,
+        barge_in_config: Optional[BargeInConfig] = None,
+        barge_in_clock: Optional[Callable[[], float]] = None,
         max_binary_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
         max_json_message_bytes: int = MAX_JSON_MESSAGE_BYTES,
         uplink_queue_size: int = 64,
@@ -134,6 +148,12 @@ class StreamingSession:
             if vad_engine is not None
             else None
         )
+        self._barge_in_config = barge_in_config or BargeInConfig()
+        self._barge_in_config.validate()
+        self._barge_in_gate = BargeInGate(self._barge_in_config, clock=barge_in_clock)
+        if self._vad_pipeline is not None:
+            self._barge_in_gate.update_neg_threshold(self._vad_pipeline.config.neg_threshold)
+        self._session_barge_in_override: bool = True
         self.max_binary_payload_bytes = max_binary_payload_bytes
         self.max_json_message_bytes = max_json_message_bytes
         self.response_mode = (
@@ -147,6 +167,7 @@ class StreamingSession:
         self.generation_fence = GenerationFence(initial=0)
         self.active_token: Optional[TurnCancellationToken] = None
         self.active_turn_id: Optional[str] = None
+        self._active_response_turn_id: Optional[str] = None
         self.active_response_id: Optional[str] = None
 
         self._stt_route: Optional[STTRouteDecision] = None
@@ -164,6 +185,11 @@ class StreamingSession:
         self._inflight_stt_tokens: set[TurnCancellationToken] = set()
         self._pending_stt_cleanup_tokens: list[TurnCancellationToken] = []
         self._pending_response_cleanup_tokens: list[TurnCancellationToken] = []
+        self._detached_cleanup_tasks: deque[asyncio.Task[Any]] = deque()
+        self._detached_worker_snapshots: dict[
+            asyncio.Task[Any],
+            tuple[list[TurnCancellationToken], list[TurnCancellationToken]],
+        ] = {}
         self._last_uplink_codec: int = CODEC_PCM_S16LE_16K
         self.last_transcript_handoff: Optional[STTTranscriptHandoff] = None
 
@@ -220,6 +246,14 @@ class StreamingSession:
     def live_task_count(self) -> int:
         return sum(1 for t in self._tasks if not t.done())
 
+    @property
+    def effective_barge_in_enabled(self) -> bool:
+        return bool(
+            self._barge_in_config.enabled
+            and self._vad_pipeline is not None
+            and self._session_barge_in_override
+        )
+
     def begin_response_generation(
         self,
         *,
@@ -233,6 +267,7 @@ class StreamingSession:
             if advance_fence
             else self.generation_fence.active_generation_id
         )
+        self._active_response_turn_id = turn_id
         self.active_turn_id = turn_id
         self.active_response_id = response_id
         token = TurnCancellationToken(generation_id=new_gen)
@@ -257,24 +292,288 @@ class StreamingSession:
         if token is not None and token not in self._pending_response_cleanup_tokens:
             self._pending_response_cleanup_tokens.append(token)
 
-    async def _run_pending_response_cleanups(self, *, timeout_per_token: float = 1.0) -> None:
-        """Run cleanups for all detached response tokens once, bounded per token (L6)."""
+    def _pop_pending_cleanup_snapshots(
+        self,
+    ) -> tuple[list[TurnCancellationToken], list[TurnCancellationToken]]:
+        response_tokens = list(self._pending_response_cleanup_tokens)
+        self._pending_response_cleanup_tokens.clear()
+        stt_tokens = list(self._pending_stt_cleanup_tokens)
+        self._pending_stt_cleanup_tokens.clear()
+        return response_tokens, stt_tokens
+
+    async def _run_pending_response_cleanups(
+        self,
+        *,
+        timeout_per_token: float = _DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
+    ) -> None:
+        """Run cleanups for all detached response tokens once, bounded per token."""
         pending = list(self._pending_response_cleanup_tokens)
         self._pending_response_cleanup_tokens.clear()
+        await self._run_response_token_snapshot(pending, timeout_per_token=timeout_per_token)
+
+    async def _run_response_token_snapshot(
+        self,
+        pending: list[TurnCancellationToken],
+        *,
+        timeout_per_token: float = _DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
+    ) -> None:
+        # Rely on TurnCancellationToken.run_cleanups(per_callback_timeout=...) so one
+        # stalling callback never cancels sibling callbacks or child token cleanups (M25-G2-M1).
         for resp_tok in pending:
             try:
-                await asyncio.wait_for(resp_tok.run_cleanups(), timeout=timeout_per_token)
-            except asyncio.TimeoutError:
+                await resp_tok.run_cleanups(per_callback_timeout=timeout_per_token)
+            except Exception as exc:
                 logger.warning(
-                    "Timed out running detached response cleanup",
+                    "Detached response cleanup failed",
                     extra={
-                        "event": "ws.response_cleanup_timeout",
+                        "event": "stream.cleanup_error",
                         "data": {
                             "generation_id": resp_tok.generation_id,
-                            "timeout_seconds": timeout_per_token,
+                            "error_type": type(exc).__name__,
                         },
                     },
                 )
+
+    async def _run_stt_token_snapshot(
+        self,
+        pending: list[TurnCancellationToken],
+        *,
+        timeout_per_token: float = _DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
+    ) -> None:
+        for stt_tok in pending:
+            try:
+                await stt_tok.run_cleanups(per_callback_timeout=timeout_per_token)
+            except Exception as exc:
+                logger.warning(
+                    "Detached STT cleanup failed",
+                    extra={
+                        "event": "stream.cleanup_error",
+                        "data": {
+                            "generation_id": stt_tok.generation_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    },
+                )
+
+    @staticmethod
+    def _merge_unique_tokens(
+        first: list[TurnCancellationToken],
+        second: list[TurnCancellationToken],
+    ) -> list[TurnCancellationToken]:
+        seen: set[int] = set()
+        merged: list[TurnCancellationToken] = []
+        for tok in (*first, *second):
+            tid = id(tok)
+            if tid not in seen:
+                seen.add(tid)
+                merged.append(tok)
+        return merged
+
+    def _schedule_detached_cleanup(
+        self,
+        *,
+        response_tokens: Optional[list[TurnCancellationToken]] = None,
+        stt_tokens: Optional[list[TurnCancellationToken]] = None,
+        generation_id: int = 0,
+        response_id: Optional[str] = None,
+    ) -> Optional[asyncio.Task[Any]]:
+        """Spawn a FIFO-tracked bounded cleanup worker (cap 4 per session, D4)."""
+        if response_tokens is None and stt_tokens is None:
+            resp_snap, stt_snap = self._pop_pending_cleanup_snapshots()
+        else:
+            resp_snap = list(response_tokens or [])
+            stt_snap = list(stt_tokens or [])
+        if not resp_snap and not stt_snap:
+            return None
+
+        # Prune completed workers before checking the FIFO cap.
+        while self._detached_cleanup_tasks and self._detached_cleanup_tasks[0].done():
+            done_task = self._detached_cleanup_tasks.popleft()
+            self._detached_worker_snapshots.pop(done_task, None)
+        alive: deque[asyncio.Task[Any]] = deque()
+        for existing_task in self._detached_cleanup_tasks:
+            if existing_task.done():
+                self._detached_worker_snapshots.pop(existing_task, None)
+            else:
+                alive.append(existing_task)
+        self._detached_cleanup_tasks = alive
+
+        evicted_resp: list[TurnCancellationToken] = []
+        evicted_stt: list[TurnCancellationToken] = []
+        while len(self._detached_cleanup_tasks) >= _MAX_DETACHED_CLEANUP_WORKERS:
+            oldest = self._detached_cleanup_tasks.popleft()
+            old_resp, old_stt = self._detached_worker_snapshots.pop(oldest, ([], []))
+            if not oldest.done():
+                oldest.cancel()
+            # Carry forward any tokens whose cleanups have not yet been drained (M25-G2-M3).
+            evicted_resp = self._merge_unique_tokens(evicted_resp, old_resp)
+            evicted_stt = self._merge_unique_tokens(evicted_stt, old_stt)
+        if evicted_resp:
+            resp_snap = self._merge_unique_tokens(evicted_resp, resp_snap)
+        if evicted_stt:
+            stt_snap = self._merge_unique_tokens(evicted_stt, stt_snap)
+
+        async def _worker() -> None:
+            started = time.perf_counter()
+            timed_out = False
+            error_type: Optional[str] = None
+            inner = asyncio.create_task(_run_inner())
+            try:
+                done, pending = await asyncio.wait(
+                    {inner},
+                    timeout=_DETACHED_WORKER_TIMEOUT_SECONDS,
+                )
+                if pending:
+                    timed_out = True
+                    inner.cancel()
+                    settled, _ = await asyncio.wait({inner}, timeout=0.1)
+                    for fin in settled:
+                        if not fin.cancelled():
+                            _ = fin.exception()
+                    if not inner.done():
+                        inner.add_done_callback(
+                            lambda t: None if t.cancelled() else t.exception()
+                        )
+                    logger.warning(
+                        "Detached cleanup worker exceeded overall timeout",
+                        extra={
+                            "event": "ws.response_cleanup_timeout",
+                            "data": {
+                                "generation_id": generation_id,
+                                "response_id": response_id,
+                                "timeout_seconds": _DETACHED_WORKER_TIMEOUT_SECONDS,
+                            },
+                        },
+                    )
+                else:
+                    for fin in done:
+                        if not fin.cancelled():
+                            exc = fin.exception()
+                            if exc is not None:
+                                error_type = type(exc).__name__
+            except asyncio.CancelledError:
+                if not inner.done():
+                    inner.cancel()
+                inner.add_done_callback(
+                    lambda t: None if t.cancelled() else t.exception()
+                )
+                raise
+            except Exception as exc:
+                error_type = type(exc).__name__
+            finally:
+                cur = asyncio.current_task()
+                if cur is not None:
+                    self._detached_worker_snapshots.pop(cur, None)
+                    try:
+                        self._detached_cleanup_tasks.remove(cur)
+                    except ValueError:
+                        pass
+                duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                log_data: dict[str, Any] = {
+                    "generation_id": generation_id,
+                    "response_id": response_id,
+                    "duration_ms": duration_ms,
+                    "timed_out": timed_out,
+                }
+                if error_type is not None:
+                    log_data["error_type"] = error_type
+                logger.info(
+                    "Detached stream cleanup completed",
+                    extra={"event": "ws.cleanup_completed", "data": log_data},
+                )
+
+        async def _run_inner() -> None:
+            await self._run_response_token_snapshot(
+                resp_snap,
+                timeout_per_token=_DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
+            )
+            await self._run_stt_token_snapshot(
+                stt_snap,
+                timeout_per_token=_DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
+            )
+
+        task = self._spawn_task(
+            _worker(),
+            name=f"ws-cleanup-{self.session_id}-{generation_id}",
+        )
+        self._detached_cleanup_tasks.append(task)
+        self._detached_worker_snapshots[task] = (resp_snap, stt_snap)
+        return task
+
+    def schedule_interrupted_history_patch(
+        self,
+        *,
+        token: TurnCancellationToken,
+        delivery_status: Optional[str] = None,
+    ) -> bool:
+        """Schedule a bounded response-ID-anchored CAS history patch without awaiting."""
+        if not self._barge_in_config.history_patch_enabled:
+            return False
+        if self._response_coordinator is None:
+            return False
+        if self._cleaned_up or self.state == StreamLifecycleState.CLOSED:
+            return False
+        ctx = token.history_context
+        if ctx is None or not ctx.response_id or ctx.session_ended or ctx.response_completed:
+            return False
+
+        emitted_prefix = "".join(ctx.emitted_parts)
+        has_emitted_text = bool(emitted_prefix.strip())
+        before_audio = ctx.tts_clauses_sent > 0 and ctx.audio_chunks_sent == 0
+        if delivery_status is not None:
+            resolved_status = delivery_status
+        elif has_emitted_text or ctx.audio_chunks_sent > 0:
+            resolved_status = "interrupted"
+        elif before_audio:
+            resolved_status = "cancelled_before_output"
+        elif ctx.is_tier1_policy and ctx.llm_completed:
+            resolved_status = "interrupted"
+        else:
+            resolved_status = "cancelled_before_output"
+
+        patched_content = format_interrupted_assistant_text(
+            is_tier1_policy=ctx.is_tier1_policy,
+            is_otp_pending_guard=ctx.is_otp_pending_guard,
+            base_text=ctx.deterministic_text,
+            emitted_prefix=emitted_prefix,
+            before_audio=before_audio,
+            audio_chunks_sent=ctx.audio_chunks_sent,
+        )
+        target_response_id = ctx.response_id
+        coordinator = self._response_coordinator
+
+        async def _patch_worker() -> None:
+            try:
+                patch_fn = getattr(coordinator, "patch_interrupted_history", None)
+                if callable(patch_fn):
+                    await patch_fn(
+                        session_id=self.session_id,
+                        response_id=target_response_id,
+                        delivery_status=resolved_status,
+                        patched_content=patched_content,
+                        lock_wait_timeout=0.3,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Interrupted history patch worker failed",
+                    extra={
+                        "event": "history.interruption_patched",
+                        "data": {
+                            "response_id": target_response_id,
+                            "delivery_status": resolved_status,
+                            "prefix_chars": len(patched_content),
+                            "outcome": f"error:{type(exc).__name__}",
+                        },
+                    },
+                )
+
+        self._spawn_task(
+            _patch_worker(),
+            name=f"ws-hpatch-{self.session_id}-{target_response_id}",
+        )
+        return True
 
     @property
     def active_tts_route(self) -> Optional[TTSRouteDecision]:
@@ -302,11 +601,16 @@ class StreamingSession:
             self._tts_session_active = False
             self._tts_active_owner = None
 
-    def purge_stale_downlink(self) -> int:
-        """Purge stale/cancelled downlink items and update `_downlink_idle` if drained."""
-        removed = self.downlink_queue.purge_stale(self.generation_fence)
+    def purge_stale_downlink_with_bytes(self) -> tuple[int, int]:
+        """Purge stale/cancelled downlink items, return `(removed, purged_bytes)`."""
+        removed, purged_bytes = self.downlink_queue.purge_stale_with_bytes(self.generation_fence)
         if self.downlink_queue.size == 0 and not self._downlink_sending:
             self._downlink_idle.set()
+        return removed, purged_bytes
+
+    def purge_stale_downlink(self) -> int:
+        """Purge stale/cancelled downlink items and update `_downlink_idle` if drained."""
+        removed, _ = self.purge_stale_downlink_with_bytes()
         return removed
 
     def _compute_cancelled_stage(self, prev_state: StreamLifecycleState) -> str:
@@ -332,66 +636,307 @@ class StreamingSession:
             self._counted_turn_ids.add(turn_id)
             self.turns_seen += 1
 
+    def interrupt_active_response_nowait(
+        self,
+        *,
+        reason: str = "user_stop",
+        trigger_source: Optional[str] = None,
+        emit_event: bool = True,
+        stage_override: Optional[str] = None,
+        cancel_stt_and_vad: bool = False,
+        force_fence: bool = False,
+        schedule_cleanup: bool = True,
+    ) -> dict[str, Any]:
+        """Synchronously fence, cancel active tokens, purge stale downlink, and emit interrupt.
+
+        Zero awaits execute on this critical path (M25 §D.1 Stages 3–8).
+        """
+        started = time.perf_counter()
+        if trigger_source is not None:
+            resolved_source = trigger_source
+        elif reason == "barge_in":
+            resolved_source = "vad_barge_in"
+        elif reason == "new_turn":
+            resolved_source = "new_turn"
+        elif reason == "otp_submitted":
+            resolved_source = "otp_submitted"
+        else:
+            resolved_source = "client_cancel"
+
+        prev_state = self.state
+        if prev_state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
+            current_gen = self.generation_fence.active_generation_id
+            return {
+                "cancelled_generation_id": current_gen,
+                "active_generation_id": current_gen,
+                "reason": reason,
+                "trigger_source": resolved_source,
+                "cancelled_at_stage": "closed",
+                "purged_downlink_items": 0,
+                "history_patch_scheduled": False,
+                "cancel_propagation_ms": 0.0,
+            }
+
+        # D7 / Gap G5 / M25-G2-M2: goodbye drain matrix — never revert to LISTENING.
+        if self._draining_for_close:
+            if resolved_source in ("vad_barge_in", "new_turn"):
+                current_gen = self.generation_fence.active_generation_id
+                logger.debug(
+                    "Ignored barge-in or new turn during goodbye drain",
+                    extra={
+                        "event": "ws.barge_in_deduped",
+                        "data": {
+                            "generation_id": current_gen,
+                            "reason": "goodbye_drain",
+                        },
+                    },
+                )
+                return {
+                    "cancelled_generation_id": current_gen,
+                    "active_generation_id": current_gen,
+                    "reason": reason,
+                    "trigger_source": resolved_source,
+                    "cancelled_at_stage": "draining",
+                    "purged_downlink_items": 0,
+                    "history_patch_scheduled": False,
+                    "cancel_propagation_ms": 0.0,
+                }
+            cancelled_gen = self.generation_fence.active_generation_id
+            cancelled_response_id = self.active_response_id
+            self.request_close(WS_CLOSE_NORMAL, reason, emit_ended=True)
+            new_gen = self.generation_fence.active_generation_id
+            if schedule_cleanup:
+                resp_snap, stt_snap = self._pop_pending_cleanup_snapshots()
+                self._schedule_detached_cleanup(
+                    response_tokens=resp_snap,
+                    stt_tokens=stt_snap,
+                    generation_id=cancelled_gen,
+                    response_id=cancelled_response_id,
+                )
+            cancel_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            return {
+                "cancelled_generation_id": cancelled_gen,
+                "active_generation_id": new_gen,
+                "reason": reason,
+                "trigger_source": resolved_source,
+                "cancelled_at_stage": "draining",
+                "purged_downlink_items": 0,
+                "history_patch_scheduled": False,
+                "cancel_propagation_ms": cancel_ms,
+            }
+
+        has_active_response = self.active_token is not None and not self.active_token.is_cancelled
+        if not has_active_response and not force_fence:
+            if cancel_stt_and_vad:
+                if self._vad_pipeline is not None:
+                    self._vad_pipeline.reset(reason)
+                self._cancel_inflight_stt_tokens(reason)
+                if schedule_cleanup:
+                    resp_snap, stt_snap = self._pop_pending_cleanup_snapshots()
+                    self._schedule_detached_cleanup(
+                        response_tokens=resp_snap,
+                        stt_tokens=stt_snap,
+                        generation_id=self.generation_fence.active_generation_id,
+                    )
+            current_gen = self.generation_fence.active_generation_id
+            return {
+                "cancelled_generation_id": current_gen,
+                "active_generation_id": current_gen,
+                "reason": reason,
+                "trigger_source": resolved_source,
+                "cancelled_at_stage": "idle",
+                "purged_downlink_items": 0,
+                "history_patch_scheduled": False,
+                "cancel_propagation_ms": 0.0,
+            }
+
+        stage = (
+            stage_override
+            if stage_override is not None
+            else self._compute_cancelled_stage(prev_state)
+        )
+        cancelled_gen = self.generation_fence.active_generation_id
+        cancelled_turn_id = self._active_response_turn_id or self.active_turn_id
+        cancelled_response_id = self.active_response_id
+        token = self.active_token
+        gb_token = self._goodbye_token
+        if cancel_stt_and_vad:
+            if self._vad_pipeline is not None:
+                self._vad_pipeline.reset(reason)
+            self._cancel_inflight_stt_tokens(reason)
+
+        if token is not None:
+            token.cancel(reason=reason)
+            self._queue_response_cleanup(token)
+            self.active_token = None
+            self._active_response_turn_id = None
+            self.active_response_id = None
+        if gb_token is not None:
+            gb_token.cancel(reason=reason)
+            self._queue_response_cleanup(gb_token)
+            self._goodbye_token = None
+        # Sync unconditional clear with owner=None before Turn N+1 starts (M25-M4).
+        self.set_tts_session_active(False, owner=None)
+
+        new_gen = self.generation_fence.advance()
+        purged, purged_bytes = self.purge_stale_downlink_with_bytes()
+        self.cancellations_count += 1
+
+        history_patch_scheduled = False
+        if (
+            token is not None
+            and token.phase2_committed
+            and not token.history_patch_scheduled
+        ):
+            history_patch_scheduled = self.schedule_interrupted_history_patch(token=token)
+            token.history_patch_scheduled = history_patch_scheduled
+
+        if prev_state in (StreamLifecycleState.SPEAKING, StreamLifecycleState.PROCESSING):
+            self.state = StreamLifecycleState.INTERRUPTING
+
+        cancel_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        payload: dict[str, Any] = {
+            "cancelled_generation_id": cancelled_gen,
+            "active_generation_id": new_gen,
+            "reason": reason,
+            "trigger_source": resolved_source,
+            "cancelled_at_stage": stage,
+            "purged_downlink_items": purged,
+            "history_patch_scheduled": history_patch_scheduled,
+            "cancel_propagation_ms": cancel_ms,
+        }
+
+        if emit_event and self.state not in (StreamLifecycleState.CLOSED, StreamLifecycleState.ENDED):
+            self.send_control_event(
+                "response.interrupted",
+                payload,
+                turn_id=cancelled_turn_id,
+                response_id=cancelled_response_id,
+                generation_id=new_gen,
+                fenced=False,
+            )
+            if self.state == StreamLifecycleState.INTERRUPTING:
+                self.state = StreamLifecycleState.LISTENING
+
+        if schedule_cleanup:
+            resp_snap, stt_snap = self._pop_pending_cleanup_snapshots()
+            self._schedule_detached_cleanup(
+                response_tokens=resp_snap,
+                stt_tokens=stt_snap,
+                generation_id=cancelled_gen,
+                response_id=cancelled_response_id,
+            )
+
+        self._bind_log_context()
+        logger.info(
+            "Generation fenced after cancellation",
+            extra={
+                "event": "ws.generation_fenced",
+                "data": {
+                    "cancelled_generation_id": cancelled_gen,
+                    "active_generation_id": new_gen,
+                    "reason": reason,
+                },
+            },
+        )
+        if purged > 0:
+            logger.info(
+                "Purged stale downlink items",
+                extra={
+                    "event": "ws.downlink_purged",
+                    "data": {
+                        "cancelled_generation_id": cancelled_gen,
+                        "purged_items": purged,
+                        "purged_bytes": purged_bytes,
+                    },
+                },
+            )
+        logger.info(
+            "Streaming response cancelled",
+            extra={
+                "event": "ws.response_cancelled",
+                "data": {
+                    "reason": reason,
+                    "trigger_source": resolved_source,
+                    "cancelled_generation_id": cancelled_gen,
+                    "active_generation_id": new_gen,
+                    "purged_downlink_items": purged,
+                    "cancel_propagation_ms": cancel_ms,
+                },
+            },
+        )
+        return payload
+
     def _dispatch_response_handoff(self, handoff: STTTranscriptHandoff) -> None:
         """Synchronously supersede any prior response and spawn the new response task (zero awaits)."""
-        if self._response_coordinator is None or self._draining_for_close:
+        if self._response_coordinator is None:
+            return
+        if self._draining_for_close:
+            logger.debug(
+                "Ignored new turn handoff during goodbye drain",
+                extra={
+                    "event": "ws.barge_in_deduped",
+                    "data": {
+                        "generation_id": self.generation_fence.active_generation_id,
+                        "reason": "goodbye_drain",
+                    },
+                },
+            )
             return
         if self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
             return
 
+        handoff_started = time.perf_counter()
+        prev_gen = self.generation_fence.active_generation_id
         prev_token = self.active_token
         superseded_active = False
         if prev_token is not None and not prev_token.is_cancelled:
             superseded_active = True
-            prev_state = self.state
-            stage = self._compute_cancelled_stage(prev_state)
-            cancelled_gen = self.generation_fence.active_generation_id
-            prev_turn_id = self.active_turn_id
-            prev_response_id = self.active_response_id
-            prev_token.cancel(reason="new_turn")
-            self.set_tts_session_active(False)
+            self.interrupt_active_response_nowait(
+                reason="new_turn",
+                trigger_source="new_turn",
+                emit_event=True,
+                cancel_stt_and_vad=False,
+                force_fence=False,
+                schedule_cleanup=True,
+            )
+        elif prev_token is not None:
             self._queue_response_cleanup(prev_token)
             self.active_token = None
-            # Single generation_fence advance on overlap (L7).
-            new_fence_gen = self.generation_fence.advance()
-            purged = self.downlink_queue.purge_stale(self.generation_fence)
-            if self.downlink_queue.size == 0 and not self._downlink_sending:
-                self._downlink_idle.set()
-            self.cancellations_count += 1
-            self.send_control_event(
-                "response.interrupted",
-                {
-                    "cancelled_generation_id": cancelled_gen,
-                    "active_generation_id": new_fence_gen,
-                    "reason": "new_turn",
-                    "cancelled_at_stage": stage,
-                    "purged_downlink_items": purged,
-                    "cancel_propagation_ms": 0.0,
-                },
-                turn_id=prev_turn_id,
-                response_id=prev_response_id,
-                generation_id=new_fence_gen,
-                fenced=False,
+            resp_snap, stt_snap = self._pop_pending_cleanup_snapshots()
+            self._schedule_detached_cleanup(
+                response_tokens=resp_snap,
+                stt_tokens=stt_snap,
+                generation_id=prev_token.generation_id,
             )
-        else:
-            if prev_token is not None:
-                self._queue_response_cleanup(prev_token)
-                self.active_token = None
-            prev_token = None
 
         response_id = self._allocate_response_id()
+        # Keep advance_fence=not superseded_active:
+        # - After VAD barge-in (G -> G+1), active_token is None so superseded_active=False -> G+2 (D3).
+        # - On direct overlapping new_turn (G -> G+1), superseded_active=True -> single fence advance (M23 L7).
         new_token = self.begin_response_generation(
             turn_id=handoff.turn_id,
             response_id=response_id,
             advance_fence=not superseded_active,
         )
         self.state = StreamLifecycleState.PROCESSING
+        logger.info(
+            "Response turn handoff dispatched",
+            extra={
+                "event": "ws.turn_handoff_latency",
+                "data": {
+                    "prev_generation_id": prev_gen,
+                    "new_generation_id": new_token.generation_id,
+                    "handoff_ms": round((time.perf_counter() - handoff_started) * 1000.0, 3),
+                    "superseded_active": superseded_active,
+                },
+            },
+        )
         task = self._spawn_task(
             self._run_response_turn(
                 handoff=handoff,
                 response_id=response_id,
                 token=new_token,
-                prev_token=prev_token,
             ),
             name=f"ws-resp-{self.session_id}-{response_id}",
         )
@@ -403,13 +948,10 @@ class StreamingSession:
         handoff: STTTranscriptHandoff,
         response_id: str,
         token: TurnCancellationToken,
-        prev_token: Optional[TurnCancellationToken],
     ) -> None:
         coordinator = self._response_coordinator
         try:
-            if prev_token is not None:
-                self._queue_response_cleanup(prev_token)
-            await self._run_pending_response_cleanups()
+            # Gap G3: Turn N+1 never awaits Turn N's remote cleanup.
             if coordinator is None or token.is_cancelled:
                 return
             await coordinator.handle_transcript_handoff(
@@ -439,14 +981,19 @@ class StreamingSession:
                     retryable=True,
                 )
         finally:
-            await token.run_cleanups()
+            await token.run_cleanups(per_callback_timeout=_DETACHED_PER_TOKEN_TIMEOUT_SECONDS)
             if self._goodbye_token is token:
                 self._goodbye_token = None
-            if self.active_token is token:
-                self.set_tts_session_active(False)
+            # Gap G9: capture ownership AFTER run_cleanups() and BEFORE detach_active_token().
+            was_active = self.active_token is token
+            if was_active:
+                self.set_tts_session_active(False, owner=None)
+                self._active_response_turn_id = None
+                self.active_response_id = None
             self.detach_active_token(token)
             if (
-                self.state in (StreamLifecycleState.PROCESSING, StreamLifecycleState.SPEAKING)
+                was_active
+                and self.state in (StreamLifecycleState.PROCESSING, StreamLifecycleState.SPEAKING)
                 and not token.is_cancelled
                 and not self._draining_for_close
             ):
@@ -477,12 +1024,18 @@ class StreamingSession:
             self._pending_stt_cleanup_tokens.append(stt_tok)
         return tokens
 
-    async def _run_pending_stt_cleanups(self) -> None:
+    async def _run_pending_stt_cleanups(
+        self,
+        *,
+        timeout_per_token: float = _DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
+    ) -> None:
         """Run cleanups for all synchronously cancelled STT tokens exactly once."""
         pending = list(self._pending_stt_cleanup_tokens)
         self._pending_stt_cleanup_tokens.clear()
-        for stt_tok in pending:
-            await stt_tok.run_cleanups()
+        await self._run_stt_token_snapshot(
+            pending,
+            timeout_per_token=timeout_per_token,
+        )
 
     def request_close(
         self,
@@ -506,16 +1059,16 @@ class StreamingSession:
                 token.cancel(reason=reason)
                 self._queue_response_cleanup(token)
                 self.active_token = None
+                self._active_response_turn_id = None
+                self.active_response_id = None
             gb_token = self._goodbye_token
             if gb_token is not None:
                 gb_token.cancel(reason=reason)
                 self._queue_response_cleanup(gb_token)
                 self._goodbye_token = None
-            self.set_tts_session_active(False)
+            self.set_tts_session_active(False, owner=None)
             self.generation_fence.advance()
-            self.downlink_queue.purge_stale(self.generation_fence)
-            if self.downlink_queue.size == 0 and not self._downlink_sending:
-                self._downlink_idle.set()
+            self.purge_stale_downlink_with_bytes()
             self.send_control_event(
                 "session.ended",
                 {"reason": reason, "total_turns": self.turns_seen},
@@ -526,98 +1079,27 @@ class StreamingSession:
         self,
         *,
         reason: str = "user_stop",
+        trigger_source: Optional[str] = None,
         emit_event: bool = True,
         stage_override: Optional[str] = None,
         cancel_stt_and_vad: bool = True,
+        wait_cleanup: bool = True,
     ) -> dict[str, Any]:
         """Cancel active tasks, bump generation fence, purge stale audio, and notify client."""
-        started = time.perf_counter()
-        prev_state = self.state
-        if prev_state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
-            current_gen = self.generation_fence.active_generation_id
-            return {
-                "cancelled_generation_id": current_gen,
-                "active_generation_id": current_gen,
-                "reason": reason,
-                "cancelled_at_stage": "closed",
-                "purged_downlink_items": 0,
-                "cancel_propagation_ms": 0.0,
-            }
-
-        stage = (
-            stage_override
-            if stage_override is not None
-            else self._compute_cancelled_stage(prev_state)
+        payload = self.interrupt_active_response_nowait(
+            reason=reason,
+            trigger_source=trigger_source,
+            emit_event=emit_event,
+            stage_override=stage_override,
+            cancel_stt_and_vad=cancel_stt_and_vad,
+            force_fence=True,
+            schedule_cleanup=not wait_cleanup,
         )
-        cancelled_gen = self.generation_fence.active_generation_id
-        cancelled_turn_id = self.active_turn_id
-        cancelled_response_id = self.active_response_id
-        token = self.active_token
-        gb_token = self._goodbye_token
-        if cancel_stt_and_vad:
-            if self._vad_pipeline is not None:
-                self._vad_pipeline.reset(reason)
-            self._cancel_inflight_stt_tokens(reason)
-
-        if token is not None:
-            token.cancel(reason=reason)
-            self._queue_response_cleanup(token)
-            self.active_token = None
-        if gb_token is not None:
-            gb_token.cancel(reason=reason)
-            self._queue_response_cleanup(gb_token)
-            self._goodbye_token = None
-        self.set_tts_session_active(False)
-
-        new_gen = self.generation_fence.advance()
-        purged = self.downlink_queue.purge_stale(self.generation_fence)
-        if self.downlink_queue.size == 0 and not self._downlink_sending:
-            self._downlink_idle.set()
-        self.cancellations_count += 1
-
-        if prev_state in (StreamLifecycleState.SPEAKING, StreamLifecycleState.PROCESSING):
-            self.state = StreamLifecycleState.INTERRUPTING
-
-        # Emit response.interrupted synchronously BEFORE awaiting remote close cleanups (M24-H5).
-        cancel_ms = round((time.perf_counter() - started) * 1000.0, 3)
-        payload = {
-            "cancelled_generation_id": cancelled_gen,
-            "active_generation_id": new_gen,
-            "reason": reason,
-            "cancelled_at_stage": stage,
-            "purged_downlink_items": purged,
-            "cancel_propagation_ms": cancel_ms,
-        }
-
-        if emit_event and self.state not in (StreamLifecycleState.CLOSED, StreamLifecycleState.ENDED):
-            self.send_control_event(
-                "response.interrupted",
-                payload,
-                turn_id=cancelled_turn_id,
-                response_id=cancelled_response_id,
-                generation_id=new_gen,
-                fenced=False,
+        if wait_cleanup:
+            await self._run_pending_response_cleanups(
+                timeout_per_token=_DETACHED_PER_TOKEN_TIMEOUT_SECONDS
             )
-            if self.state == StreamLifecycleState.INTERRUPTING:
-                self.state = StreamLifecycleState.LISTENING
-
-        await self._run_pending_response_cleanups()
-        await self._run_pending_stt_cleanups()
-
-        self._bind_log_context()
-        logger.info(
-            "Streaming response cancelled",
-            extra={
-                "event": "ws.response_cancelled",
-                "data": {
-                    "reason": reason,
-                    "cancelled_generation_id": cancelled_gen,
-                    "active_generation_id": new_gen,
-                    "purged_downlink_items": purged,
-                    "cancel_propagation_ms": cancel_ms,
-                },
-            },
-        )
+            await self._run_pending_stt_cleanups()
         return payload
 
     def send_control_event(
@@ -660,6 +1142,21 @@ class StreamingSession:
         )
         if enqueued:
             self._downlink_idle.clear()
+        elif (cancel_token is not None and cancel_token.is_cancelled) or (
+            fence_gen is not None and not self.generation_fence.allows(fence_gen)
+        ):
+            logger.debug(
+                "Dropped stale JSON control frame at enqueue",
+                extra={
+                    "event": "ws.stale_frame_dropped",
+                    "data": {
+                        "frame_kind": "json",
+                        "dropped_generation_id": fence_gen if fence_gen is not None else env_gen,
+                        "active_generation_id": self.generation_fence.active_generation_id,
+                        "drop_site": "enqueue",
+                    },
+                },
+            )
         return enqueued
 
     def send_audio_chunk(
@@ -674,9 +1171,33 @@ class StreamingSession:
         """Pack and enqueue a generation-fenced downlink binary audio chunk."""
         if cancel_token is not None and cancel_token.is_cancelled:
             self.downlink_queue.stale_dropped_count += 1
+            logger.debug(
+                "Dropped stale audio frame before sequencing",
+                extra={
+                    "event": "ws.stale_frame_dropped",
+                    "data": {
+                        "frame_kind": "audio",
+                        "dropped_generation_id": generation_id,
+                        "active_generation_id": self.generation_fence.active_generation_id,
+                        "drop_site": "send_audio_chunk",
+                    },
+                },
+            )
             return False
         if not self.generation_fence.allows(generation_id):
             self.downlink_queue.stale_dropped_count += 1
+            logger.debug(
+                "Dropped stale audio frame before sequencing",
+                extra={
+                    "event": "ws.stale_frame_dropped",
+                    "data": {
+                        "frame_kind": "audio",
+                        "dropped_generation_id": generation_id,
+                        "active_generation_id": self.generation_fence.active_generation_id,
+                        "drop_site": "send_audio_chunk",
+                    },
+                },
+            )
             return False
         raw = pack_binary_frame(
             frame_type=0x02,
@@ -745,9 +1266,33 @@ class StreamingSession:
             return False, "session_closed"
         if cancel_token is not None and cancel_token.is_cancelled:
             self.downlink_queue.stale_dropped_count += 1
+            logger.debug(
+                "Dropped stale audio frame before sequencing",
+                extra={
+                    "event": "ws.stale_frame_dropped",
+                    "data": {
+                        "frame_kind": "audio",
+                        "dropped_generation_id": generation_id,
+                        "active_generation_id": self.generation_fence.active_generation_id,
+                        "drop_site": "send_audio_chunk_paced",
+                    },
+                },
+            )
             return False, "cancelled"
         if not self.generation_fence.allows(generation_id):
             self.downlink_queue.stale_dropped_count += 1
+            logger.debug(
+                "Dropped stale audio frame before sequencing",
+                extra={
+                    "event": "ws.stale_frame_dropped",
+                    "data": {
+                        "frame_kind": "audio",
+                        "dropped_generation_id": generation_id,
+                        "active_generation_id": self.generation_fence.active_generation_id,
+                        "drop_site": "send_audio_chunk_paced",
+                    },
+                },
+            )
             return False, "stale_generation"
 
         raw = pack_binary_frame(
@@ -959,6 +1504,19 @@ class StreamingSession:
                     retryable=False,
                 )
                 return None
+            raw_reason = payload.get("reason")
+            if raw_reason is None:
+                reason = "user_stop"
+            elif not isinstance(raw_reason, str) or raw_reason not in _VALID_CANCEL_REASONS:
+                self._emit_error(
+                    "invalid_payload",
+                    "response.cancel.reason must be user_stop, barge_in, otp_submit, or new_turn.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+            else:
+                reason = raw_reason
             if not self.cancel_rate_limiter.allow():
                 logger.warning(
                     "Ignored excess response.cancel request",
@@ -987,8 +1545,12 @@ class StreamingSession:
                     },
                 )
                 return None
-            reason = str(payload.get("reason") or "user_stop")
-            await self.cancel_active_response(reason=reason, emit_event=True)
+            await self.cancel_active_response(
+                reason=reason,
+                trigger_source="client_cancel",
+                emit_event=True,
+                wait_cleanup=False,
+            )
             return None
         if event_type == "metrics.playback_ack":
             ack_event = payload.get("event")
@@ -1037,16 +1599,16 @@ class StreamingSession:
                 token.cancel(reason=end_reason)
                 self._queue_response_cleanup(token)
                 self.active_token = None
+                self._active_response_turn_id = None
+                self.active_response_id = None
             gb_token = self._goodbye_token
             if gb_token is not None:
                 gb_token.cancel(reason=end_reason)
                 self._queue_response_cleanup(gb_token)
                 self._goodbye_token = None
-            self.set_tts_session_active(False)
+            self.set_tts_session_active(False, owner=None)
             self.generation_fence.advance()
-            self.downlink_queue.purge_stale(self.generation_fence)
-            if self.downlink_queue.size == 0 and not self._downlink_sending:
-                self._downlink_idle.set()
+            self.purge_stale_downlink_with_bytes()
             self.send_control_event(
                 "session.ended",
                 {
@@ -1363,6 +1925,7 @@ class StreamingSession:
                 ),
                 "response_mode": self.response_mode,
                 "vad_enabled": self._vad_pipeline is not None,
+                "barge_in_enabled": self.effective_barge_in_enabled,
                 "max_binary_bytes": self.max_binary_payload_bytes,
                 "max_json_bytes": self.max_json_message_bytes,
                 "extensions": [],
@@ -1383,6 +1946,7 @@ class StreamingSession:
                     "tts_provider": tts_route.provider_name if tts_streaming and tts_route else "none",
                     "tts_streaming": tts_streaming,
                     "vad_enabled": self._vad_pipeline is not None,
+                    "barge_in_enabled": self.effective_barge_in_enabled,
                 },
             },
         )
@@ -1400,8 +1964,9 @@ class StreamingSession:
             )
             return None
 
-        # Step B: Validate VAD overrides without mutating state.
+        # Step B: Validate VAD overrides and barge_in_enabled without mutating state (D6 / G10).
         new_vad_cfg: Optional[EndpointingConfig] = None
+        barge_in_override_update: Optional[bool] = None
         vad_overrides = payload.get("vad")
         if vad_overrides is not None:
             if not isinstance(vad_overrides, dict):
@@ -1420,16 +1985,37 @@ class StreamingSession:
                     retryable=False,
                 )
                 return None
-            try:
-                new_vad_cfg = self._vad_pipeline.config.with_overrides(vad_overrides)
-            except ValueError as exc:
-                self._emit_error(
-                    "invalid_vad_config",
-                    str(exc),
-                    recoverable=True,
-                    retryable=False,
-                )
-                return None
+            vad_copy = dict(vad_overrides)
+            if "barge_in_enabled" in vad_copy:
+                raw_bi = vad_copy.pop("barge_in_enabled")
+                if not isinstance(raw_bi, bool):
+                    self._emit_error(
+                        "invalid_vad_config",
+                        "vad.barge_in_enabled must be a boolean.",
+                        recoverable=True,
+                        retryable=False,
+                    )
+                    return None
+                if raw_bi is True and not self._barge_in_config.enabled:
+                    self._emit_error(
+                        "barge_in_disabled",
+                        "Server-side barge-in is disabled.",
+                        recoverable=True,
+                        retryable=False,
+                    )
+                    return None
+                barge_in_override_update = raw_bi
+            if vad_copy:
+                try:
+                    new_vad_cfg = self._vad_pipeline.config.with_overrides(vad_copy)
+                except ValueError as exc:
+                    self._emit_error(
+                        "invalid_vad_config",
+                        str(exc),
+                        recoverable=True,
+                        retryable=False,
+                    )
+                    return None
 
         # Step C: Validate optional STT and TTS routes without mutating state.
         prev_route = self._stt_route
@@ -1446,9 +2032,14 @@ class StreamingSession:
         # Step D: Commit all validated changes atomically.
         if req_mode is not None:
             self.response_mode = req_mode
+        if barge_in_override_update is not None:
+            self._session_barge_in_override = barge_in_override_update
+            if barge_in_override_update is False:
+                self._barge_in_gate.reset("barge_in_disabled")
         vad_changed = False
         if new_vad_cfg is not None and self._vad_pipeline is not None:
             self._vad_pipeline.update_config(new_vad_cfg)
+            self._barge_in_gate.update_neg_threshold(new_vad_cfg.neg_threshold)
             vad_changed = True
         if should_update_route:
             self._stt_route = new_route
@@ -1473,6 +2064,7 @@ class StreamingSession:
                     "tts_provider": self._tts_route.provider_name if self._tts_route else "none",
                     "tts_codec": self._tts_route.codec_name if self._tts_route else None,
                     "vad_enabled": self._vad_pipeline is not None,
+                    "barge_in_enabled": self.effective_barge_in_enabled,
                     "vad_changed": vad_changed,
                 },
             },
@@ -1508,11 +2100,35 @@ class StreamingSession:
                 # Final fence + cancel-token check immediately prior to wire write
                 if item.cancel_token is not None and item.cancel_token.is_cancelled:
                     self.downlink_queue.stale_dropped_count += 1
+                    logger.debug(
+                        "Dropped stale frame before wire write",
+                        extra={
+                            "event": "ws.stale_frame_dropped",
+                            "data": {
+                                "frame_kind": "audio" if item.is_binary else "json",
+                                "dropped_generation_id": item.generation_id,
+                                "active_generation_id": self.generation_fence.active_generation_id,
+                                "drop_site": "downlink_sender_loop",
+                            },
+                        },
+                    )
                     continue
                 if item.generation_id is not None and not self.generation_fence.allows(
                     item.generation_id
                 ):
                     self.downlink_queue.stale_dropped_count += 1
+                    logger.debug(
+                        "Dropped stale frame before wire write",
+                        extra={
+                            "event": "ws.stale_frame_dropped",
+                            "data": {
+                                "frame_kind": "audio" if item.is_binary else "json",
+                                "dropped_generation_id": item.generation_id,
+                                "active_generation_id": self.generation_fence.active_generation_id,
+                                "drop_site": "downlink_sender_loop",
+                            },
+                        },
+                    )
                     continue
                 if item.is_binary:
                     await self.websocket.send_bytes(bytes(item.data))
@@ -1577,7 +2193,8 @@ class StreamingSession:
         self._active_stt_session = stt_session
         self._active_stt_turn_id = resolved_turn_id
         self._active_stt_token = stt_token
-        self.active_turn_id = resolved_turn_id
+        if self.active_token is None:
+            self.active_turn_id = resolved_turn_id
         self._bind_log_context()
 
         start_task = self._spawn_task(
@@ -1686,6 +2303,71 @@ class StreamingSession:
             self._active_stt_token = None
         return True
 
+    def _evaluate_barge_in_for_vad_event(self, event: VADEvent) -> None:
+        """Run isolated BargeInGate synchronously against a VAD event (zero awaits)."""
+        has_active_response = self.active_token is not None and not self.active_token.is_cancelled
+        is_draining_or_terminal = self._draining_for_close or self.state in (
+            StreamLifecycleState.ENDED,
+            StreamLifecycleState.CLOSED,
+        )
+        stage_allowed = (self.state == StreamLifecycleState.SPEAKING) or (
+            self._barge_in_config.allow_during_processing
+            and (self.state == StreamLifecycleState.PROCESSING or self._tts_session_active)
+        )
+        active_gen = self.generation_fence.active_generation_id
+        decision = self._barge_in_gate.evaluate(
+            event,
+            effective_enabled=self.effective_barge_in_enabled,
+            has_active_response=has_active_response,
+            is_draining_or_terminal=is_draining_or_terminal,
+            stage_allowed=stage_allowed,
+            active_generation_id=active_gen,
+        )
+        if decision.should_trigger:
+            stage = self._compute_cancelled_stage(self.state)
+            logger.info(
+                "Qualified VAD barge-in detected",
+                extra={
+                    "event": "vad.barge_in_detected",
+                    "data": {
+                        "cancelled_generation_id": active_gen,
+                        "probability": round(decision.probability, 4),
+                        "sustained_ms": decision.sustained_ms,
+                        "stage": stage,
+                        "trigger_source": "vad_barge_in",
+                    },
+                },
+            )
+            self.interrupt_active_response_nowait(
+                reason="barge_in",
+                trigger_source="vad_barge_in",
+                emit_event=True,
+                cancel_stt_and_vad=False,
+                force_fence=False,
+                schedule_cleanup=True,
+            )
+        elif has_active_response and decision.reason in (
+            "already_cancelled",
+            "cooldown",
+            "draining_or_terminal",
+            "disabled",
+        ):
+            reason_label = (
+                "goodbye_drain"
+                if decision.reason == "draining_or_terminal"
+                else decision.reason
+            )
+            logger.debug(
+                "VAD barge-in suppressed or deduped",
+                extra={
+                    "event": "ws.barge_in_deduped",
+                    "data": {
+                        "generation_id": active_gen,
+                        "reason": reason_label,
+                    },
+                },
+            )
+
     async def _dispatch_vad_events(
         self,
         vad_events: list[VADEvent],
@@ -1693,14 +2375,15 @@ class StreamingSession:
         route: Optional[STTRouteDecision],
         sample_rate: int,
     ) -> None:
-        """Bridge normalized VAD events to WS control envelopes and the M21 STT lifecycle."""
+        """Bridge normalized VAD events to WS control envelopes, barge-in, and M21 STT lifecycle."""
         for event in vad_events:
             if self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED):
                 return
             if isinstance(event, VADSpeechStartEvent):
                 utterance_turn_id = self._allocate_turn_id()
                 self._active_vad_turn_id = utterance_turn_id
-                self.active_turn_id = utterance_turn_id
+                if self.active_token is None:
+                    self.active_turn_id = utterance_turn_id
                 self._bind_log_context()
                 self.send_control_event(
                     "vad.speech_start",
@@ -1711,6 +2394,8 @@ class StreamingSession:
                     },
                     turn_id=utterance_turn_id,
                 )
+                # Evaluate BargeInGate BEFORE route check and await _ensure_stt_session_started().
+                self._evaluate_barge_in_for_vad_event(event)
                 if route is not None:
                     stt_session = await self._ensure_stt_session_started(
                         route, sample_rate, turn_id=utterance_turn_id
@@ -1723,6 +2408,7 @@ class StreamingSession:
                         ):
                             self._vad_pipeline.reset("stt_start_failed")
                         self._active_vad_turn_id = None
+                        self._barge_in_gate.reset("stt_start_failed")
                         continue
                     for preroll_chunk in event.preroll_pcm:
                         ok = await self._forward_stt_audio(
@@ -1734,6 +2420,7 @@ class StreamingSession:
                         if not ok:
                             break
             elif isinstance(event, VADSpeechContinueEvent):
+                self._evaluate_barge_in_for_vad_event(event)
                 stt_session = self._active_stt_session
                 if stt_session is not None:
                     await self._forward_stt_audio(
@@ -1743,6 +2430,7 @@ class StreamingSession:
                         reset_vad_on_error=True,
                     )
             elif isinstance(event, VADSpeechEndEvent):
+                self._evaluate_barge_in_for_vad_event(event)
                 end_turn_id = self._active_stt_turn_id or self._active_vad_turn_id
                 self._active_vad_turn_id = None
                 if not event.is_valid_utterance:
@@ -1767,6 +2455,8 @@ class StreamingSession:
                         is_eos=True,
                         reset_vad_on_error=True,
                     )
+            elif isinstance(event, VADResetEvent):
+                self._evaluate_barge_in_for_vad_event(event)
             elif isinstance(event, VADAudioRejectedEvent):
                 self._emit_error(
                     event.code,
@@ -1775,6 +2465,7 @@ class StreamingSession:
                     retryable=True,
                 )
             elif isinstance(event, VADErrorEvent):
+                self._evaluate_barge_in_for_vad_event(event)
                 self._cancel_active_stt_turn("vad_inference_error")
                 await self._run_pending_stt_cleanups()
                 self._emit_error(
@@ -2019,6 +2710,8 @@ class StreamingSession:
         # Synchronous, cancellation-proof teardown runs first (zero awaits).
         token = self.active_token
         self.active_token = None
+        self._active_response_turn_id = None
+        self.active_response_id = None
         if token is not None:
             token.cancel(reason=reason)
             self._queue_response_cleanup(token)
@@ -2027,15 +2720,28 @@ class StreamingSession:
         if gb_token is not None:
             gb_token.cancel(reason=reason)
             self._queue_response_cleanup(gb_token)
-        self.set_tts_session_active(False)
+        self.set_tts_session_active(False, owner=None)
         if self._vad_pipeline is not None:
             self._vad_pipeline.close()
+        self._barge_in_gate.reset(reason)
         self._cancel_inflight_stt_tokens(reason)
+
+        for task_snap, (rem_resp, rem_stt) in list(self._detached_worker_snapshots.items()):
+            self._detached_worker_snapshots.pop(task_snap, None)
+            if rem_resp:
+                self._pending_response_cleanup_tokens = self._merge_unique_tokens(
+                    self._pending_response_cleanup_tokens, rem_resp
+                )
+            if rem_stt:
+                self._pending_stt_cleanup_tokens = self._merge_unique_tokens(
+                    self._pending_stt_cleanup_tokens, rem_stt
+                )
 
         current = asyncio.current_task()
         to_cancel = [t for t in list(self._tasks) if t is not current and not t.done()]
         for task in to_cancel:
             task.cancel()
+        self._detached_cleanup_tasks.clear()
 
         self.uplink_queue.clear()
         self.downlink_queue.clear()
@@ -2047,7 +2753,7 @@ class StreamingSession:
         try:
             with anyio.move_on_after(1.5, shield=True):
                 await self._run_pending_response_cleanups(timeout_per_token=0.5)
-                await self._run_pending_stt_cleanups()
+                await self._run_pending_stt_cleanups(timeout_per_token=0.5)
                 if to_cancel:
                     done, _ = await asyncio.wait(to_cancel, timeout=1.0)
                     for task in done:
@@ -2100,6 +2806,8 @@ class StreamingSessionManager:
         response_coordinator: Optional[Any] = None,
         vad_engine: Optional[VADEngine] = None,
         vad_config: Optional[EndpointingConfig] = None,
+        barge_in_config: Optional[BargeInConfig] = None,
+        barge_in_clock: Optional[Callable[[], float]] = None,
         max_binary_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
         max_json_message_bytes: int = MAX_JSON_MESSAGE_BYTES,
         uplink_queue_size: int = 64,
@@ -2119,6 +2827,8 @@ class StreamingSessionManager:
         self._response_coordinator = response_coordinator
         self._vad_engine = vad_engine
         self._vad_config = vad_config
+        self._barge_in_config = barge_in_config
+        self._barge_in_clock = barge_in_clock
         self._max_binary_payload_bytes = max_binary_payload_bytes
         self._max_json_message_bytes = max_json_message_bytes
         self._uplink_queue_size = uplink_queue_size
@@ -2151,6 +2861,8 @@ class StreamingSessionManager:
             response_coordinator=self._response_coordinator,
             vad_engine=self._vad_engine,
             vad_config=self._vad_config,
+            barge_in_config=self._barge_in_config,
+            barge_in_clock=self._barge_in_clock,
             max_binary_payload_bytes=self._max_binary_payload_bytes,
             max_json_message_bytes=self._max_json_message_bytes,
             uplink_queue_size=self._uplink_queue_size,
