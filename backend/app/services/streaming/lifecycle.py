@@ -3,8 +3,9 @@
 import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+import inspect
 import logging
 import time
 from typing import Any, Optional
@@ -27,6 +28,30 @@ class StreamLifecycleState(str, Enum):
     CLOSED = "CLOSED"
 
 
+@dataclass
+class ResponseHistoryContext:
+    """Turn-scoped history metadata used to format D1 interruption patches accurately."""
+
+    response_id: str
+    is_tier1_policy: bool
+    is_otp_pending_guard: bool = False
+    deterministic_text: str = ""
+    session_ended: bool = False
+    emitted_parts: list[str] = field(default_factory=list)
+    tts_clauses_sent: int = 0
+    audio_chunks_sent: int = 0
+    llm_completed: bool = False
+    response_completed: bool = False
+
+
+def _retrieve_cleanup_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        try:
+            _ = task.exception()
+        except Exception:
+            pass
+
+
 class TurnCancellationToken:
     """Per-generation cancellation coordinator tracking tasks and async cleanup hooks."""
 
@@ -35,6 +60,9 @@ class TurnCancellationToken:
         self.cancel_event = asyncio.Event()
         self.reason: Optional[str] = None
         self.cancelled_at: Optional[float] = None
+        self.phase2_committed: bool = False
+        self.history_patch_scheduled: bool = False
+        self.history_context: Optional[ResponseHistoryContext] = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._cleanups: list[Callable[[], Awaitable[None]]] = []
         self._children: list[TurnCancellationToken] = []
@@ -94,25 +122,93 @@ class TurnCancellationToken:
             child.cancel(reason=reason)
         return True
 
-    async def run_cleanups(self) -> None:
-        """Await all registered cleanup hooks (and child cleanups) safely."""
+    async def run_cleanups(self, *, per_callback_timeout: Optional[float] = None) -> None:
+        """Await all registered cleanup hooks and child cleanups independently.
+
+        When `per_callback_timeout` is set, each callback runs under a bounded `asyncio.wait`
+        so one slow or raising callback/child never skips sibling cleanups.
+        """
         cleanups = list(self._cleanups)
         self._cleanups.clear()
         children = list(self._children)
         self._children.clear()
         for cb in cleanups:
+            if per_callback_timeout is None:
+                try:
+                    await cb()
+                except Exception as exc:
+                    logger.warning(
+                        "Turn cleanup callback failed",
+                        extra={
+                            "event": "stream.cleanup_error",
+                            "data": {
+                                "generation_id": self.generation_id,
+                                "error_type": type(exc).__name__,
+                            },
+                        },
+                    )
+                continue
+
+            cb_task = asyncio.create_task(cb())
             try:
-                await cb()
-            except Exception as exc:
+                done, pending = await asyncio.wait(
+                    {cb_task},
+                    timeout=max(0.0, per_callback_timeout),
+                )
+            except asyncio.CancelledError:
+                if not cb_task.done():
+                    cb_task.cancel()
+                cb_task.add_done_callback(_retrieve_cleanup_exception)
+                raise
+
+            if pending:
+                cb_task.cancel()
+                settled, _ = await asyncio.wait({cb_task}, timeout=0.1)
+                for finished in settled:
+                    _retrieve_cleanup_exception(finished)
+                if not cb_task.done():
+                    cb_task.add_done_callback(_retrieve_cleanup_exception)
                 logger.warning(
-                    "Turn cleanup callback failed",
+                    "Turn cleanup callback timed out",
                     extra={
-                        "event": "stream.cleanup_error",
-                        "data": {"generation_id": self.generation_id, "error": str(exc)},
+                        "event": "ws.response_cleanup_timeout",
+                        "data": {
+                            "generation_id": self.generation_id,
+                            "timeout_seconds": per_callback_timeout,
+                        },
                     },
                 )
+                continue
+
+            for finished in done:
+                if not finished.cancelled():
+                    exc = finished.exception()
+                    if exc is not None:
+                        logger.warning(
+                            "Turn cleanup callback failed",
+                            extra={
+                                "event": "stream.cleanup_error",
+                                "data": {
+                                    "generation_id": self.generation_id,
+                                    "error_type": type(exc).__name__,
+                                },
+                            },
+                        )
+
         for child in children:
-            await child.run_cleanups()
+            try:
+                await child.run_cleanups(per_callback_timeout=per_callback_timeout)
+            except Exception as exc:
+                logger.warning(
+                    "Child turn cleanup failed",
+                    extra={
+                        "event": "stream.cleanup_error",
+                        "data": {
+                            "generation_id": child.generation_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    },
+                )
 
 
 @dataclass(frozen=True)
@@ -338,15 +434,20 @@ class BoundedDownlinkQueue:
         self._sync_space_event()
         return item
 
-    def purge_stale(self, fence: GenerationFence) -> int:
-        """Immediately remove all queued items disallowed by `fence` or cancelled token."""
+    def purge_stale_with_bytes(self, fence: GenerationFence) -> tuple[int, int]:
+        """Remove all queued items disallowed by `fence` or cancelled token, with byte accounting."""
         kept: deque[DownlinkItem] = deque()
         removed = 0
+        purged_bytes = 0
         for item in self._deque:
             token_cancelled = item.cancel_token is not None and item.cancel_token.is_cancelled
             fence_blocked = item.generation_id is not None and not fence.allows(item.generation_id)
             if token_cancelled or fence_blocked:
                 removed += 1
+                if item.is_binary:
+                    purged_bytes += len(bytes(item.data))
+                else:
+                    purged_bytes += len(str(item.data).encode("utf-8"))
                 self.stale_dropped_count += 1
             else:
                 kept.append(item)
@@ -354,6 +455,11 @@ class BoundedDownlinkQueue:
         if not self._deque:
             self._not_empty.clear()
         self._sync_space_event()
+        return removed, purged_bytes
+
+    def purge_stale(self, fence: GenerationFence) -> int:
+        """Immediately remove all queued items disallowed by `fence` or cancelled token."""
+        removed, _ = self.purge_stale_with_bytes(fence)
         return removed
 
     def clear(self) -> int:
@@ -473,7 +579,13 @@ class ActiveStreamRegistry:
         async with self._lock:
             return self.unregister_nowait(session_id, handle)
 
-    async def cancel_session(self, session_id: str, *, reason: str) -> bool:
+    async def cancel_session(
+        self,
+        session_id: str,
+        *,
+        reason: str,
+        wait_cleanup: bool = False,
+    ) -> bool:
         """Cancel the active response on `session_id` if connected locally."""
         async with self._lock:
             handle = self._streams.get(session_id)
@@ -481,7 +593,17 @@ class ActiveStreamRegistry:
             return False
         cancel_fn = getattr(handle, "cancel_active_response", None)
         if callable(cancel_fn):
-            result = cancel_fn(reason=reason)
+            try:
+                params = inspect.signature(cancel_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            accepts_wait_cleanup = "wait_cleanup" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if accepts_wait_cleanup:
+                result = cancel_fn(reason=reason, wait_cleanup=wait_cleanup)
+            else:
+                result = cancel_fn(reason=reason)
             if asyncio.iscoroutine(result):
                 await result
             return True

@@ -524,6 +524,39 @@ class GroqResponseStreamer(StreamingLLMProvider):
                 raise asyncio.CancelledError
 
     async def close(self) -> None:
+        """Boundedly drain detached SSE entry/exit cleanup tasks, then close owned client."""
+        deadline = time.perf_counter() + 2.0
+        while self._cleanup_tasks:
+            pending = list(self._cleanup_tasks)
+            remaining = max(0.0, deadline - time.perf_counter())
+            if remaining <= 0.0:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.wait(pending, timeout=0.2)
+                for task in pending:
+                    if task.done():
+                        if not task.cancelled():
+                            _ = task.exception()
+                        self._cleanup_tasks.discard(task)
+                break
+            done, not_done = await asyncio.wait(pending, timeout=remaining)
+            for task in done:
+                if not task.cancelled():
+                    _ = task.exception()
+                self._cleanup_tasks.discard(task)
+            if not_done:
+                for task in not_done:
+                    task.cancel()
+                settled, _ = await asyncio.wait(not_done, timeout=0.2)
+                for task in settled:
+                    if not task.cancelled():
+                        _ = task.exception()
+                    self._cleanup_tasks.discard(task)
+                break
+            # Yield once so done callbacks (e.g., _close_late_stream) enqueue before re-checking.
+            await asyncio.sleep(0)
+
         if self._owns_client and self._http_client is not None:
             client = self._http_client
             self._http_client = None

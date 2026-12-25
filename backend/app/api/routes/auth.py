@@ -65,7 +65,7 @@ async def verify_session_otp(
 
     registry = getattr(request.app.state, "active_stream_registry", None)
     if registry is not None:
-        await registry.cancel_session(session_id, reason="otp_submitted")
+        await registry.cancel_session(session_id, reason="otp_submitted", wait_cleanup=False)
 
     latencies.update(orch_result.latency_ms)
 
@@ -118,7 +118,7 @@ async def resend_session_otp(
 
     registry = getattr(request.app.state, "active_stream_registry", None)
     if registry is not None:
-        await registry.cancel_session(session_id, reason="otp_submitted")
+        await registry.cancel_session(session_id, reason="otp_submitted", wait_cleanup=False)
 
     latencies.update(orch_result.latency_ms)
 
