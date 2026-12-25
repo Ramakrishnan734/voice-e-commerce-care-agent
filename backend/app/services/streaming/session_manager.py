@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 import logging
+import re
 import time
 from typing import Any, Optional, Protocol
 
@@ -90,6 +91,7 @@ _VALID_PLAYBACK_ACK_EVENTS = frozenset(
 _VALID_CANCEL_REASONS = frozenset(
     {"user_stop", "barge_in", "otp_submit", "new_turn"}
 )
+_RESP_ID_NUM_RE = re.compile(r"^resp-(\d+)$")
 
 
 class StreamWebSocket(Protocol):
@@ -434,6 +436,16 @@ class StreamingSession:
                         inner.add_done_callback(
                             lambda t: None if t.cancelled() else t.exception()
                         )
+                    if not self._cleaned_up:
+                        for tok in resp_snap:
+                            if tok.has_pending_cleanups:
+                                self._queue_response_cleanup(tok)
+                        for tok in stt_snap:
+                            if (
+                                tok.has_pending_cleanups
+                                and tok not in self._pending_stt_cleanup_tokens
+                            ):
+                                self._pending_stt_cleanup_tokens.append(tok)
                     logger.warning(
                         "Detached cleanup worker exceeded overall timeout",
                         extra={
@@ -483,14 +495,45 @@ class StreamingSession:
                 )
 
         async def _run_inner() -> None:
-            await self._run_response_token_snapshot(
-                resp_snap,
-                timeout_per_token=_DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
-            )
-            await self._run_stt_token_snapshot(
-                stt_snap,
-                timeout_per_token=_DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
-            )
+            tasks: list[asyncio.Task[None]] = []
+            if resp_snap:
+                tasks.append(
+                    asyncio.create_task(
+                        self._run_response_token_snapshot(
+                            resp_snap,
+                            timeout_per_token=_DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
+                        )
+                    )
+                )
+            if stt_snap:
+                tasks.append(
+                    asyncio.create_task(
+                        self._run_stt_token_snapshot(
+                            stt_snap,
+                            timeout_per_token=_DETACHED_PER_TOKEN_TIMEOUT_SECONDS,
+                        )
+                    )
+                )
+            if not tasks:
+                return
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                try:
+                    await asyncio.wait(tasks, timeout=0.05)
+                except asyncio.CancelledError:
+                    pass
+                for t in tasks:
+                    if t.done() and not t.cancelled():
+                        _ = t.exception()
+                    elif not t.done():
+                        t.add_done_callback(
+                            lambda finished: None if finished.cancelled() else finished.exception()
+                        )
+                raise
 
         task = self._spawn_task(
             _worker(),
@@ -1874,6 +1917,21 @@ class StreamingSession:
             )
             return WS_CLOSE_SESSION_NOT_FOUND
 
+        # Monotonically seed response ID counter past prior history on WS reconnect (M25-G3-L2).
+        max_hist_resp = 0
+        for turn in session_state.conversation_history:
+            if turn.response_id:
+                match = _RESP_ID_NUM_RE.match(turn.response_id)
+                if match:
+                    num = int(match.group(1))
+                    if num > max_hist_resp:
+                        max_hist_resp = num
+        self._response_counter = max(
+            self._response_counter,
+            session_state.turn_count,
+            max_hist_resp,
+        )
+
         route = self._stt_route
         stt_provider = route.provider_name if route is not None else "none"
         stt_mode = route.effective_mode if route is not None else "none"
@@ -2752,8 +2810,25 @@ class StreamingSession:
 
         try:
             with anyio.move_on_after(1.5, shield=True):
-                await self._run_pending_response_cleanups(timeout_per_token=0.5)
-                await self._run_pending_stt_cleanups(timeout_per_token=0.5)
+                cleanup_tasks: list[asyncio.Task[None]] = [
+                    asyncio.create_task(
+                        self._run_pending_response_cleanups(timeout_per_token=0.5)
+                    ),
+                    asyncio.create_task(
+                        self._run_pending_stt_cleanups(timeout_per_token=0.5)
+                    ),
+                ]
+                try:
+                    await asyncio.gather(*cleanup_tasks)
+                except asyncio.CancelledError:
+                    for ct in cleanup_tasks:
+                        if not ct.done():
+                            ct.cancel()
+                    for ct in cleanup_tasks:
+                        ct.add_done_callback(
+                            lambda finished: None if finished.cancelled() else finished.exception()
+                        )
+                    raise
                 if to_cancel:
                     done, _ = await asyncio.wait(to_cancel, timeout=1.0)
                     for task in done:

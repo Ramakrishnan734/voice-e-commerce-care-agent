@@ -75,6 +75,13 @@ class TurnCancellationToken:
     def tracked_task_count(self) -> int:
         return len(self._tasks)
 
+    @property
+    def has_pending_cleanups(self) -> bool:
+        """Return True if this token or any descendant child still has unrun cleanups."""
+        return bool(self._cleanups) or any(
+            child.has_pending_cleanups for child in self._children
+        )
+
     def create_child(self) -> "TurnCancellationToken":
         """Create a linked child token cancelled automatically when this parent cancels."""
         child = TurnCancellationToken(generation_id=self.generation_id)
@@ -125,14 +132,14 @@ class TurnCancellationToken:
     async def run_cleanups(self, *, per_callback_timeout: Optional[float] = None) -> None:
         """Await all registered cleanup hooks and child cleanups independently.
 
+        Callbacks are popped one-by-one and children are retained until their pending
+        cleanups finish, so external `asyncio.CancelledError` preserves unstarted sibling
+        callbacks and child tokens for a later harvest (M25-G3-M1).
         When `per_callback_timeout` is set, each callback runs under a bounded `asyncio.wait`
         so one slow or raising callback/child never skips sibling cleanups.
         """
-        cleanups = list(self._cleanups)
-        self._cleanups.clear()
-        children = list(self._children)
-        self._children.clear()
-        for cb in cleanups:
+        while self._cleanups:
+            cb = self._cleanups.pop(0)
             if per_callback_timeout is None:
                 try:
                     await cb()
@@ -149,7 +156,22 @@ class TurnCancellationToken:
                     )
                 continue
 
-            cb_task = asyncio.create_task(cb())
+            try:
+                coro = cb()
+            except Exception as exc:
+                logger.warning(
+                    "Turn cleanup callback failed",
+                    extra={
+                        "event": "stream.cleanup_error",
+                        "data": {
+                            "generation_id": self.generation_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    },
+                )
+                continue
+
+            cb_task = asyncio.create_task(coro)
             try:
                 done, pending = await asyncio.wait(
                     {cb_task},
@@ -163,7 +185,11 @@ class TurnCancellationToken:
 
             if pending:
                 cb_task.cancel()
-                settled, _ = await asyncio.wait({cb_task}, timeout=0.1)
+                try:
+                    settled, _ = await asyncio.wait({cb_task}, timeout=0.1)
+                except asyncio.CancelledError:
+                    cb_task.add_done_callback(_retrieve_cleanup_exception)
+                    raise
                 for finished in settled:
                     _retrieve_cleanup_exception(finished)
                 if not cb_task.done():
@@ -195,7 +221,7 @@ class TurnCancellationToken:
                             },
                         )
 
-        for child in children:
+        for child in list(self._children):
             try:
                 await child.run_cleanups(per_callback_timeout=per_callback_timeout)
             except Exception as exc:
@@ -209,6 +235,11 @@ class TurnCancellationToken:
                         },
                     },
                 )
+            if not child.has_pending_cleanups:
+                try:
+                    self._children.remove(child)
+                except ValueError:
+                    pass
 
 
 @dataclass(frozen=True)

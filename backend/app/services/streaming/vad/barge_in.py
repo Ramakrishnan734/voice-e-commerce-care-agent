@@ -32,10 +32,24 @@ class BargeInConfig:
     window_duration_ms: float = WINDOW_DURATION_MS
 
     def validate(self) -> None:
-        if not math.isfinite(self.speech_threshold) or not (0.0 < self.speech_threshold <= 1.0):
+        if not isinstance(self.enabled, bool):
+            raise ValueError("barge_in_enabled must be a bool.")
+        if not isinstance(self.allow_during_processing, bool):
+            raise ValueError("barge_in_allow_during_processing must be a bool.")
+        if not isinstance(self.history_patch_enabled, bool):
+            raise ValueError("barge_in_history_patch_enabled must be a bool.")
+        if (
+            isinstance(self.speech_threshold, bool)
+            or not isinstance(self.speech_threshold, (int, float))
+            or not math.isfinite(self.speech_threshold)
+            or not (0.0 < self.speech_threshold <= 1.0)
+        ):
             raise ValueError("barge_in_speech_threshold must be a finite number in (0.0, 1.0].")
-        if not math.isfinite(self.neg_threshold) or not (
-            0.0 <= self.neg_threshold <= self.speech_threshold
+        if (
+            isinstance(self.neg_threshold, bool)
+            or not isinstance(self.neg_threshold, (int, float))
+            or not math.isfinite(self.neg_threshold)
+            or not (0.0 <= self.neg_threshold <= self.speech_threshold)
         ):
             raise ValueError(
                 "neg_threshold must satisfy 0.0 <= neg_threshold <= barge_in_speech_threshold."
@@ -52,7 +66,12 @@ class BargeInConfig:
             or not (0 <= self.cooldown_ms <= 5000)
         ):
             raise ValueError("barge_in_cooldown_ms must be an integer in [0, 5000].")
-        if not math.isfinite(self.window_duration_ms) or self.window_duration_ms <= 0.0:
+        if (
+            isinstance(self.window_duration_ms, bool)
+            or not isinstance(self.window_duration_ms, (int, float))
+            or not math.isfinite(self.window_duration_ms)
+            or self.window_duration_ms <= 0.0
+        ):
             raise ValueError("window_duration_ms must be a finite positive number.")
 
     @classmethod
