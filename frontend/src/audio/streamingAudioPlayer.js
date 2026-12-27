@@ -84,6 +84,8 @@ export class StreamingAudioPlayer {
     this.captureWorkletUrl =
       options.captureWorkletUrl ?? new URL("./pcmCaptureProcessor.js", import.meta.url).href;
 
+    this.setTimeoutFn = options.setTimeoutFn ?? ((fn, ms) => globalThis.setTimeout(fn, ms));
+    this.clearTimeoutFn = options.clearTimeoutFn ?? ((id) => globalThis.clearTimeout(id));
     this.maxMp3Bytes = options.maxMp3Bytes ?? MAX_MP3_BYTES;
     this.queue = options.queue ?? new AudioPlaybackQueue(options.queueOptions);
     this.resampler = new LinearResampler(24000, 48000);
@@ -124,8 +126,10 @@ export class StreamingAudioPlayer {
     this.pendingRampFlush = false;
     this.pendingRampCancelledGenId = 0;
     this.lastActiveWsGenerationId = 0;
+    this.nonOtpInterruptSeq = 0;
     this.captureStartEpoch = 0;
-    this.flushAckWaiters = [];
+    this.nextCaptureFlushSeq = 0;
+    this.flushAckWaiters = new Map();
 
     this.eosSentForGen = new Set();
     this.renderedSamplesByGen = new Map();
@@ -134,6 +138,7 @@ export class StreamingAudioPlayer {
     this.mp3OverflowWarned = new Set();
     this.activeBufferSource = null;
     this.activeBufferSourceGen = 0;
+    this.activeBufferSourceIsRestOtp = false;
 
     this.underrunCount = 0;
     this.totalDroppedSamples = 0;
@@ -152,6 +157,20 @@ export class StreamingAudioPlayer {
     return Boolean(this.activeBufferSource);
   }
 
+  get isRestOtpPlaying() {
+    return Boolean(this.activeBufferSource && this.activeBufferSourceIsRestOtp);
+  }
+
+  stopActiveBufferSource() {
+    if (!this.activeBufferSource) return false;
+    this.nonOtpInterruptSeq += 1;
+    this._stopActiveBufferSource();
+    if (this.queue.activeGenerationId === 0) {
+      this.playbackState = "idle";
+    }
+    return true;
+  }
+
   hasActiveMp3ForGen(generationId) {
     return (
       this.mp3BufferByGen.has(generationId) ||
@@ -166,7 +185,10 @@ export class StreamingAudioPlayer {
     this.pendingRampFlush = false;
     this.pendingRampCancelledGenId = 0;
     this.lastActiveWsGenerationId = 0;
+    this.nonOtpInterruptSeq = 0;
     this.captureStartEpoch = 0;
+    this.nextCaptureFlushSeq = 0;
+    this.activeBufferSourceIsRestOtp = false;
     this._resolveFlushWaiters();
     this.underrunCount = 0;
     this.totalDroppedSamples = 0;
@@ -178,12 +200,21 @@ export class StreamingAudioPlayer {
     this.mp3OverflowWarned.clear();
   }
 
-  _resolveFlushWaiters() {
-    if (this.flushAckWaiters.length === 0) return;
-    const waiters = this.flushAckWaiters;
-    this.flushAckWaiters = [];
-    for (const done of waiters) {
-      done();
+  _resolveFlushWaiters(flushSeq = null) {
+    if (this.flushAckWaiters.size === 0) return;
+    if (flushSeq === null) {
+      const entries = Array.from(this.flushAckWaiters.values());
+      this.flushAckWaiters.clear();
+      for (const done of entries) {
+        done(false);
+      }
+      return;
+    }
+    for (const [seq, done] of Array.from(this.flushAckWaiters.entries())) {
+      if (seq <= flushSeq) {
+        this.flushAckWaiters.delete(seq);
+        done(true);
+      }
     }
   }
 
@@ -455,7 +486,13 @@ export class StreamingAudioPlayer {
           this.pendingRampFlush = false;
           this.pendingRampCancelledGenId = 0;
         }
-        this.playbackState = "idle";
+        if (
+          !this.activeBufferSource &&
+          (this.queue.activeGenerationId === 0 ||
+            this.queue.activeGenerationId < this.queue.minAcceptedGenerationId)
+        ) {
+          this.playbackState = "idle";
+        }
         this.onPlaybackFlushed(msg);
         break;
       case "drained":
@@ -573,6 +610,13 @@ export class StreamingAudioPlayer {
     }
 
     if (result.accepted && frame.payload?.byteLength > 0) {
+      // M26-FA-M2: stop active REST OTP or older-generation AudioBufferSourceNode before newer WS PCM plays.
+      if (
+        this.activeBufferSource !== null &&
+        (this.activeBufferSourceIsRestOtp || this.activeBufferSourceGen < frame.generationId)
+      ) {
+        this._stopActiveBufferSource();
+      }
       this.lastActiveWsGenerationId = Math.max(this.lastActiveWsGenerationId, frame.generationId);
     }
 
@@ -597,12 +641,14 @@ export class StreamingAudioPlayer {
   _handleMp3Frame(frame) {
     const genId = frame.generationId;
     if (!Number.isInteger(genId) || genId < 1 || genId < this.queue.minAcceptedGenerationId) {
+      this.queue.staleDroppedChunks += 1;
       return { accepted: false, reason: "stale_generation" };
     }
     if (!this.queue.seqTracker.observe(frame.seq)) {
       return { accepted: false, reason: "out_of_order" };
     }
     if (genId < this.queue.activeGenerationId) {
+      this.queue.staleDroppedChunks += 1;
       return { accepted: false, reason: "stale_generation" };
     }
 
@@ -652,6 +698,13 @@ export class StreamingAudioPlayer {
           this.onTruncation({ generationId: genId, kind: "mp3_buffer_overflow" });
         }
       } else {
+        // M26-FA-M2: stop active REST OTP or older AudioBufferSourceNode on accepted newer MP3 audio.
+        if (
+          this.activeBufferSource !== null &&
+          (this.activeBufferSourceIsRestOtp || this.activeBufferSourceGen < genId)
+        ) {
+          this._stopActiveBufferSource();
+        }
         entry.chunks.push(payload.slice());
         entry.totalBytes += payload.byteLength;
         this.lastActiveWsGenerationId = Math.max(this.lastActiveWsGenerationId, genId);
@@ -720,40 +773,56 @@ export class StreamingAudioPlayer {
       return false;
     }
 
-    this._playDecodedBuffer(decoded, generationId);
-    return true;
+    return this._playDecodedBuffer(decoded, generationId);
   }
 
-  async playBase64Audio(base64, { epoch = this.connectionEpoch, minAcceptedBeforePost } = {}) {
-    if (this.disposed || !base64) return false;
+  async playBase64Audio(
+    base64,
+    { epoch = this.connectionEpoch, wsGenAtPost, interruptSeqAtPost } = {}
+  ) {
+    if (this.disposed || typeof base64 !== "string" || base64.length === 0) return false;
+    // M26-FA-L7: reject oversized encoded MP3 payloads before calling atob().
+    const maxBase64Len = Math.ceil((this.maxMp3Bytes * 4) / 3) + 4;
+    if (base64.length > maxBase64Len) return false;
     const ctx = this.audioContext || this.unlockOnUserGesture();
     if (!ctx || typeof ctx.decodeAudioData !== "function") return false;
 
-    const baselineMinGen = minAcceptedBeforePost ?? this.queue.minAcceptedGenerationId;
+    const baselineWsGen =
+      typeof wsGenAtPost === "number" ? wsGenAtPost : this.lastActiveWsGenerationId;
+    const baselineInterruptSeq =
+      typeof interruptSeqAtPost === "number" ? interruptSeqAtPost : this.nonOtpInterruptSeq;
+
+    let rawBuf;
+    try {
+      rawBuf = base64ToArrayBuffer(base64);
+    } catch {
+      return false;
+    }
+    if (rawBuf.byteLength > this.maxMp3Bytes) return false;
+
     let decoded;
     try {
-      decoded = await ctx.decodeAudioData(base64ToArrayBuffer(base64));
+      decoded = await ctx.decodeAudioData(rawBuf);
     } catch {
       return false;
     }
 
-    // Skip REST OTP audio if disposed, epoch changed, or a newer WS generation started playing.
+    // M26-FA-H1: suppress REST OTP audio only if disposed, epoch changed, interrupted, or a newer WS gen started.
     if (
       this.disposed ||
       this.connectionEpoch !== epoch ||
-      (this.lastActiveWsGenerationId >= baselineMinGen &&
-        this.lastActiveWsGenerationId > 0)
+      this.lastActiveWsGenerationId > baselineWsGen ||
+      this.nonOtpInterruptSeq !== baselineInterruptSeq
     ) {
       return false;
     }
 
-    this._playDecodedBuffer(decoded, 0, { isRestOtp: true });
-    return true;
+    return this._playDecodedBuffer(decoded, 0, { isRestOtp: true });
   }
 
   _playDecodedBuffer(decoded, generationId, { isRestOtp = false } = {}) {
     const ctx = this.audioContext;
-    if (!ctx || this.disposed) return;
+    if (!ctx || this.disposed) return false;
 
     this._stopActiveBufferSource();
     const source = ctx.createBufferSource();
@@ -776,7 +845,40 @@ export class StreamingAudioPlayer {
     source.connect(this.gainNode);
     this.activeBufferSource = source;
     this.activeBufferSourceGen = generationId;
+    this.activeBufferSourceIsRestOtp = Boolean(isRestOtp);
     this.playbackState = "playing";
+
+    source.onended = () => {
+      if (this.activeBufferSource !== source) return;
+      try {
+        source.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.activeBufferSource = null;
+      this.activeBufferSourceGen = 0;
+      this.activeBufferSourceIsRestOtp = false;
+      this.playbackState = "idle";
+      this.onMp3Finished({ generationId, played: true, durationMs, isRestOtp });
+    };
+
+    // M26-FA-L3: call source.start() BEFORE emitting first_audio_played and return false on throw.
+    try {
+      source.start();
+    } catch {
+      try {
+        source.onended = null;
+        source.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.activeBufferSource = null;
+      this.activeBufferSourceGen = 0;
+      this.activeBufferSourceIsRestOtp = false;
+      this.playbackState = "idle";
+      this.onMp3Finished({ generationId, played: false, reason: "start_failed", isRestOtp });
+      return false;
+    }
 
     if (!isRestOtp && generationId > 0) {
       this.lastActiveWsGenerationId = Math.max(this.lastActiveWsGenerationId, generationId);
@@ -789,28 +891,7 @@ export class StreamingAudioPlayer {
         lastProcessedPushSeq: this.queue.nextPushSeq,
       });
     }
-
-    source.onended = () => {
-      if (this.activeBufferSource !== source) return;
-      try {
-        source.disconnect();
-      } catch {
-        /* ignore */
-      }
-      this.activeBufferSource = null;
-      this.activeBufferSourceGen = 0;
-      this.playbackState = "idle";
-      this.onMp3Finished({ generationId, played: true, durationMs, isRestOtp });
-    };
-
-    try {
-      source.start();
-    } catch {
-      this.activeBufferSource = null;
-      this.activeBufferSourceGen = 0;
-      this.playbackState = "idle";
-      this.onMp3Finished({ generationId, played: false, reason: "start_failed", isRestOtp });
-    }
+    return true;
   }
 
   _stopActiveBufferSource() {
@@ -818,6 +899,7 @@ export class StreamingAudioPlayer {
     if (!source) return;
     this.activeBufferSource = null;
     this.activeBufferSourceGen = 0;
+    this.activeBufferSourceIsRestOtp = false;
     try {
       source.onended = null;
       source.stop();
@@ -864,18 +946,24 @@ export class StreamingAudioPlayer {
     });
 
     // Guarantee #8: duplicate/stale cancelAndFlush must not disrupt active Turn N+1 (M26-AUD-H2).
+    // M26-FA-M1: preserve REST OTP AudioBufferSourceNode across otp_submitted / otp_submit echoes.
+    const isOtpCancelEcho = reason === "otp_submitted" || reason === "otp_submit";
     const hasStaleBufferSource =
       this.activeBufferSource !== null &&
-      this.activeBufferSourceGen > 0 &&
-      this.activeBufferSourceGen < result.minAcceptedGenerationId;
+      (this.activeBufferSourceIsRestOtp
+        ? !isOtpCancelEcho
+        : this.activeBufferSourceGen > 0 &&
+          this.activeBufferSourceGen < result.minAcceptedGenerationId);
     const hasStaleMp3Buffer =
       cancelledGenerationId != null && this.mp3BufferByGen.has(cancelledGenerationId);
     const hasValidActivePlayback =
       (this.queue.activeGenerationId > 0 &&
         this.queue.activeGenerationId >= result.minAcceptedGenerationId) ||
       (this.activeBufferSource !== null &&
-        this.activeBufferSourceGen >= result.minAcceptedGenerationId &&
-        this.activeBufferSourceGen > 0);
+        ((this.activeBufferSourceIsRestOtp && isOtpCancelEcho) ||
+          (!this.activeBufferSourceIsRestOtp &&
+            this.activeBufferSourceGen > 0 &&
+            this.activeBufferSourceGen >= result.minAcceptedGenerationId)));
     if (
       immediateOverride === null &&
       !hasStaleBufferSource &&
@@ -887,6 +975,7 @@ export class StreamingAudioPlayer {
       if (result.changed || hasStaleMp3Buffer) {
         this._evictPerGenMaps(result.minAcceptedGenerationId);
         if (result.changed && this.playbackNode) {
+          // M26-FA-M4: silent fenceOnly update avoids spurious flushed on active MP3/Turn N+1.
           this.playbackNode.port.postMessage({
             type: "flush",
             connectionEpoch: this.connectionEpoch,
@@ -894,6 +983,7 @@ export class StreamingAudioPlayer {
             cancelledGenerationId: cancelledGenerationId ?? 0,
             reason,
             immediate: false,
+            fenceOnly: true,
           });
         }
       }
@@ -904,12 +994,17 @@ export class StreamingAudioPlayer {
       };
     }
 
+    if (!isOtpCancelEcho) {
+      this.nonOtpInterruptSeq += 1;
+    }
     this._evictPerGenMaps(result.minAcceptedGenerationId);
     this.resampler.reset();
-    if (this.activeBufferSourceGen < result.minAcceptedGenerationId) {
+    if (hasStaleBufferSource) {
       this._stopActiveBufferSource();
     }
-    this.playbackState = "idle";
+    if (!this.activeBufferSource) {
+      this.playbackState = "idle";
+    }
 
     const immediate =
       immediateOverride !== null
@@ -952,6 +1047,7 @@ export class StreamingAudioPlayer {
     this.pendingRampFlush = false;
     this.pendingRampCancelledGenId = 0;
     this.lastActiveWsGenerationId = 0;
+    this.nonOtpInterruptSeq = 0;
     this.playbackState = "idle";
 
     if (this.playbackNode) {
@@ -1117,7 +1213,11 @@ export class StreamingAudioPlayer {
         } else if (msg.type === "level") {
           this.onCaptureLevel(msg.rms);
         } else if (msg.type === "flush_ack") {
-          this._resolveFlushWaiters();
+          this._resolveFlushWaiters(
+            typeof msg.flushSeq === "number" && Number.isInteger(msg.flushSeq)
+              ? msg.flushSeq
+              : null
+          );
         } else if (msg.type === "error") {
           this.onAudioError({ code: msg.code || "capture_error", message: msg.message || "Capture error" });
         }
@@ -1146,31 +1246,47 @@ export class StreamingAudioPlayer {
     });
   }
 
-  flushCapture(reason = "audio_input_end") {
+  flushCapture(reason = "audio_input_end", { disableAfterFlush = false, flushSeq = 0 } = {}) {
+    if (disableAfterFlush) {
+      this.captureEnabled = false;
+    }
     if (!this.captureNode) return;
     this.captureNode.port.postMessage({
       type: "flush",
       connectionEpoch: this.connectionEpoch,
       reason,
+      disableAfterFlush: Boolean(disableAfterFlush),
+      flushSeq,
     });
   }
 
-  flushCaptureAndWait(reason = "audio_input_end", timeoutMs = 150) {
-    if (!this.captureNode) return Promise.resolve();
+  flushCaptureAndWait(
+    reason = "audio_input_end",
+    timeoutMs = 150,
+    { disableAfterFlush = false } = {}
+  ) {
+    if (!this.captureNode) {
+      if (disableAfterFlush) this.captureEnabled = false;
+      return Promise.resolve(false);
+    }
+    // M26-FA-L5: correlated flushSeq waiters with timeout eviction and atomic disableAfterFlush.
+    this.nextCaptureFlushSeq += 1;
+    const flushSeq = this.nextCaptureFlushSeq;
     return new Promise((resolve) => {
       let settled = false;
-      const timer = setTimeout(() => {
+      const timer = this.setTimeoutFn(() => {
         if (settled) return;
         settled = true;
-        resolve();
+        this.flushAckWaiters.delete(flushSeq);
+        resolve(false);
       }, timeoutMs);
-      this.flushAckWaiters.push(() => {
+      this.flushAckWaiters.set(flushSeq, (acked) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        resolve();
+        this.clearTimeoutFn(timer);
+        resolve(Boolean(acked));
       });
-      this.flushCapture(reason);
+      this.flushCapture(reason, { disableAfterFlush, flushSeq });
     });
   }
 
