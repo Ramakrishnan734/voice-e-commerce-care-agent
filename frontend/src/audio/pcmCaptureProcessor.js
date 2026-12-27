@@ -185,6 +185,8 @@ export class PCMCaptureEngine {
 
     if (type === "flush") {
       const reason = typeof msg.reason === "string" ? msg.reason : "cancel";
+      const flushSeq =
+        typeof msg.flushSeq === "number" && Number.isInteger(msg.flushSeq) ? msg.flushSeq : 0;
       if (reason === "audio_input_end") {
         this._flushZeroPaddedTail();
         this._resetStreamState();
@@ -192,10 +194,15 @@ export class PCMCaptureEngine {
         // mute / cancel / unknown: discard partial tail
         this._resetStreamState();
       }
+      // Atomic disable prevents frames emitting between flush_ack and set_enabled(false) (M26-FA-L5).
+      if (msg.disableAfterFlush === true) {
+        this.enabled = false;
+      }
       this.postMessage({
         type: "flush_ack",
         connectionEpoch: this.connectionEpoch,
         reason,
+        flushSeq,
       });
       return;
     }

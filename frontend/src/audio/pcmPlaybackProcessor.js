@@ -310,6 +310,17 @@ export class PCMPlaybackEngine {
       if (fenceAdvanced) {
         this.minAcceptedGenerationId = nextMin;
       }
+
+      // Silent fence-only update (M26-FA-M4): advance fence without disturbing active playback or emitting flushed.
+      if (msg.fenceOnly === true) {
+        if (this.activeGenerationId > 0 && this.activeGenerationId < this.minAcceptedGenerationId) {
+          this._clearRing();
+          this.activeGenerationId = 0;
+          this.firstAudioPosted = false;
+        }
+        return;
+      }
+
       const hasValidActive =
         this.activeGenerationId > 0 && this.activeGenerationId >= this.minAcceptedGenerationId;
 
@@ -319,6 +330,15 @@ export class PCMPlaybackEngine {
       }
 
       if (msg.immediate === true) {
+        // M26-FA-L4: avoid duplicate flushed/playback_stopped when already IDLE after ramp finished.
+        if (
+          !fenceAdvanced &&
+          !hasActiveStale &&
+          this.state === "IDLE" &&
+          this.pendingFlushMeta === null
+        ) {
+          return;
+        }
         // Synchronously purge ring samples belonging to < minAcceptedGenerationId.
         if (this.activeGenerationId < this.minAcceptedGenerationId) {
           this._clearRing();
