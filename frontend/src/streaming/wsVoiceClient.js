@@ -60,8 +60,11 @@ export class WsVoiceClient {
     this.maxJsonBytes = MAX_JSON_MESSAGE_BYTES;
 
     this.didOpenOnce = false;
+    this.didReceiveSessionReady = false;
     this.intentionalClose = false;
     this.drainingForClose = false;
+    this.fatalProtocolErrorCode = null;
+    this.fatalProtocolErrorMessage = "";
     this.reconnectAttempts = 0;
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
@@ -96,6 +99,9 @@ export class WsVoiceClient {
     this.intentionalClose = false;
     this.drainingForClose = false;
     this.didOpenOnce = false;
+    this.didReceiveSessionReady = false;
+    this.fatalProtocolErrorCode = null;
+    this.fatalProtocolErrorMessage = "";
     this.reconnectAttempts = 0;
     this._openSocket({ isReconnect: false });
   }
@@ -132,18 +138,36 @@ export class WsVoiceClient {
     this.onEpochChange(epoch, { isReconnect });
     this.onStateChange(isReconnect ? "reconnecting" : "connecting", epoch);
 
-    const url = resolveWebSocketUrl(this.sessionId, {
-      apiBase: this.apiBase,
-      origin: this.origin,
-    });
-    const ws = new this.WebSocketCtor(url);
-    ws.binaryType = "arraybuffer";
+    let ws;
+    try {
+      const url = resolveWebSocketUrl(this.sessionId, {
+        apiBase: this.apiBase,
+        origin: this.origin,
+      });
+      ws = new this.WebSocketCtor(url);
+      ws.binaryType = "arraybuffer";
+    } catch (err) {
+      // M26-FA-L6: handle synchronous WebSocket constructor / URL errors gracefully.
+      this.ws = null;
+      const message = err?.message || "Could not open streaming connection.";
+      this.onStateChange("error", epoch);
+      this.onStateChange("closed", epoch);
+      this.onClose({
+        code: 1006,
+        reason: message,
+        epoch,
+        drainingForClose: this.drainingForClose,
+        fatalErrorCode: "websocket_init_failed",
+        fatalErrorMessage: message,
+      });
+      return;
+    }
     this.ws = ws;
 
     ws.onopen = () => {
       if (this.ws !== ws || this.connectionEpoch !== epoch) return;
       this.didOpenOnce = true;
-      this.reconnectAttempts = 0;
+      // M26-FA-L6: do NOT reset reconnectAttempts here; wait until session.ready proves stability.
       this.connectPerfMs = this.nowFn();
       this.onStateChange("open", epoch);
       this._sendSessionStart();
@@ -194,7 +218,14 @@ export class WsVoiceClient {
       }
 
       this.onStateChange("closed", epoch);
-      this.onClose({ code, reason, epoch, drainingForClose: this.drainingForClose });
+      this.onClose({
+        code,
+        reason,
+        epoch,
+        drainingForClose: this.drainingForClose,
+        fatalErrorCode: this.fatalProtocolErrorCode,
+        fatalErrorMessage: this.fatalProtocolErrorMessage,
+      });
     };
   }
 
@@ -228,7 +259,7 @@ export class WsVoiceClient {
         this.invalidJsonCount += 1;
         this.onProtocolError({ code: err.code || "invalid_json", message: err.message });
         if (err.code === "unsupported_version" || err.code === "json_too_large") {
-          this._closeForFatalProtocolError(err.code);
+          this._closeForFatalProtocolError(err.code, err.message);
         }
         return;
       }
@@ -258,6 +289,8 @@ export class WsVoiceClient {
       }
 
       if (envelope.type === "session.ready") {
+        this.didReceiveSessionReady = true;
+        this.reconnectAttempts = 0;
         const payload = envelope.payload || {};
         if (typeof payload.max_binary_bytes === "number" && Number.isInteger(payload.max_binary_bytes) && payload.max_binary_bytes > 0) {
           this.maxBinaryBytes = Math.min(payload.max_binary_bytes, MAX_BINARY_PAYLOAD_BYTES);
@@ -280,7 +313,7 @@ export class WsVoiceClient {
         this.invalidBinaryCount += 1;
         this.onProtocolError({ code: err.code || "invalid_frame", message: err.message });
         if (err.code === "unsupported_version" || err.code === "payload_too_large") {
-          this._closeForFatalProtocolError(err.code);
+          this._closeForFatalProtocolError(err.code, err.message);
         }
         return;
       }
@@ -288,8 +321,11 @@ export class WsVoiceClient {
     }
   }
 
-  _closeForFatalProtocolError(reasonCode) {
+  _closeForFatalProtocolError(reasonCode, message = "") {
     // WHATWG WebSocket.close() only permits 1000 or 3000-4999 from browser clients (M26-AUD-H1).
+    // Track fatal code/message separately so controller does not treat close(1000) as goodbye (M26-FA-M3).
+    this.fatalProtocolErrorCode = reasonCode;
+    this.fatalProtocolErrorMessage = message || `Protocol error (${reasonCode}).`;
     this.intentionalClose = true;
     try {
       this.ws?.close(WS_CLOSE_NORMAL, reasonCode);
@@ -391,6 +427,8 @@ export class WsVoiceClient {
 
   close({ sendSessionEnd = true, reason = "user_hangup", suppressCallback = false } = {}) {
     this.intentionalClose = true;
+    this.fatalProtocolErrorCode = null;
+    this.fatalProtocolErrorMessage = "";
     this._clearTimers();
     const ws = this.ws;
     if (ws && sendSessionEnd && ws.readyState === WS_OPEN) {

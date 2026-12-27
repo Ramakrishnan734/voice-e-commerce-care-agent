@@ -84,6 +84,7 @@ export class StreamingSessionController {
     this.lastStopSentAt = -STOP_DEBOUNCE_MS;
     this.drainingForClose = false;
     this.pendingSessionEndedClose = false;
+    this.micTogglePending = false;
     this.goodbyeTimer = null;
     this.hasActiveAudioForGen = new Set();
 
@@ -97,6 +98,8 @@ export class StreamingSessionController {
     this.player =
       options.player ??
       new StreamingAudioPlayer({
+        setTimeoutFn: this.setTimeoutFn,
+        clearTimeoutFn: this.clearTimeoutFn,
         ...options.playerOptions,
         onFirstAudioPlayed: (msg) => this._handleFirstAudioPlayed(msg),
         onPlaybackFlushed: (msg) => this._handlePlaybackFlushed(msg),
@@ -143,6 +146,7 @@ export class StreamingSessionController {
 
   resetForMount() {
     this.disposed = false;
+    this.micTogglePending = false;
   }
 
   async refreshHealth() {
@@ -246,6 +250,7 @@ export class StreamingSessionController {
     this._clearGoodbyeTimer();
     this.drainingForClose = false;
     this.pendingSessionEndedClose = false;
+    this.micTogglePending = false;
     this.player.dispose();
     this._clearPerEpochMaps();
     this._patchState((prev) => ({
@@ -266,6 +271,28 @@ export class StreamingSessionController {
     }));
   }
 
+  _cleanupOnFatalClose(errorMessage) {
+    this._clearGoodbyeTimer();
+    this._clearPendingTokenRaf();
+    this.drainingForClose = false;
+    this.pendingSessionEndedClose = false;
+    this.micTogglePending = false;
+    this.player.dispose();
+    this._clearPerEpochMaps();
+    this._patchState({
+      sessionId: null,
+      isMicActive: false,
+      isOtpSubmitting: false,
+      isAudioSuspended: false,
+      errorMessage,
+      warningMessage: "",
+      interimTranscript: "",
+      otpState: INITIAL_OTP_UI_STATE,
+      devMockOtp: null,
+      uiState: "error",
+    });
+  }
+
   async startCall() {
     this.disposed = false;
     this.callToken += 1;
@@ -273,6 +300,7 @@ export class StreamingSessionController {
     this._clearGoodbyeTimer();
     this.drainingForClose = false;
     this.pendingSessionEndedClose = false;
+    this.micTogglePending = false;
     this.wsClient.close({ sendSessionEnd: false, suppressCallback: true });
     this.player.dispose();
     this.player.resetForNewCall();
@@ -331,6 +359,7 @@ export class StreamingSessionController {
     const activeSessionId = this.state.sessionId;
     this.drainingForClose = false;
     this.pendingSessionEndedClose = false;
+    this.micTogglePending = false;
 
     this.wsClient.close({ sendSessionEnd: true, reason: "user_hangup" });
     this.player.dispose();
@@ -364,39 +393,50 @@ export class StreamingSessionController {
 
   async toggleMic() {
     if (this.disposed || !this.state.sessionId || this.drainingForClose) return false;
+    if (this.micTogglePending) return this.state.isMicActive;
     this.player.unlockOnUserGesture();
+    this.micTogglePending = true;
 
-    if (this.state.isMicActive) {
-      await this.player.flushCaptureAndWait("audio_input_end", 150);
-      this.player.setCaptureEnabled(false);
-      if (this.disposed || !this.state.sessionId || this.drainingForClose) return false;
-      this.wsClient.sendAudioInputEnd("manual_stop");
-      this._patchState({
-        isMicActive: false,
-        uiState: this.state.uiState === "listening" ? "processing" : this.state.uiState,
-      });
-      return false;
-    }
+    try {
+      if (this.state.isMicActive) {
+        const acked = await this.player.flushCaptureAndWait("audio_input_end", 150, {
+          disableAfterFlush: true,
+        });
+        if (!acked) {
+          this.player.setCaptureEnabled(false);
+        }
+        if (this.disposed || !this.state.sessionId || this.drainingForClose || !this.state.isMicActive) {
+          return false;
+        }
+        this.wsClient.sendAudioInputEnd("manual_stop");
+        this._patchState({
+          isMicActive: false,
+          uiState: this.state.uiState === "listening" ? "processing" : this.state.uiState,
+        });
+        return false;
+      }
 
-    const started = await this.player.startCapture();
-    if (this.disposed || !this.state.sessionId || this.drainingForClose) {
-      if (started) this.player.stopCapture();
-      return false;
+      const started = await this.player.startCapture();
+      if (this.disposed || !this.state.sessionId || this.drainingForClose) {
+        if (started) this.player.stopCapture();
+        return false;
+      }
+      if (started) {
+        this._patchState({
+          isMicActive: true,
+          errorMessage: "",
+          uiState: this.player.playbackState === "playing" ? "speaking" : "listening",
+        });
+      }
+      return started;
+    } finally {
+      this.micTogglePending = false;
     }
-    if (started) {
-      this._patchState({
-        isMicActive: true,
-        errorMessage: "",
-        uiState: this.player.playbackState === "playing" ? "speaking" : "listening",
-      });
-    }
-    return started;
   }
 
   cancelMicInput() {
     if (this.disposed || !this.state.isMicActive) return false;
-    this.player.flushCapture("cancel");
-    this.player.setCaptureEnabled(false);
+    this.player.flushCapture("cancel", { disableAfterFlush: true });
     this._patchState({
       isMicActive: false,
       interimTranscript: "",
@@ -412,7 +452,22 @@ export class StreamingSessionController {
 
     // Single optimistic fence per activeGenerationId prevents double-Stop leapfrog (§10.2).
     const cancelledGen = this.activeGenerationId;
-    if (cancelledGen <= 0) return false;
+    if (cancelledGen <= 0) {
+      // M26-FA-L2: allow visible Stop button to stop active REST OTP AudioBufferSourceNode.
+      if (this.player.hasActiveBufferSource) {
+        this.lastStopSentAt = now;
+        this.player.stopActiveBufferSource();
+        if (this.pendingSessionEndedClose && this.drainingForClose) {
+          this._finishGoodbyeDrain();
+        } else {
+          this._patchState({
+            uiState: this.state.isMicActive ? "listening" : "idle",
+          });
+        }
+        return true;
+      }
+      return false;
+    }
     this.lastStopSentAt = now;
     this.activeGenerationId = 0;
 
@@ -450,7 +505,22 @@ export class StreamingSessionController {
   }
 
   clearError() {
-    this._patchState({ errorMessage: "", warningMessage: "", uiState: "idle" });
+    // M26-FA-L1: never leave a stale sessionId attached to a permanently closed WS.
+    const staleClosedSession =
+      Boolean(this.state.sessionId) && !this.wsClient.isOpen && this.state.wsState === "closed";
+    this._patchState(
+      staleClosedSession
+        ? {
+            sessionId: null,
+            isMicActive: false,
+            otpState: INITIAL_OTP_UI_STATE,
+            devMockOtp: null,
+            errorMessage: "",
+            warningMessage: "",
+            uiState: "idle",
+          }
+        : { errorMessage: "", warningMessage: "", uiState: "idle" }
+    );
     this.refreshHealth().catch(() => {});
   }
 
@@ -470,7 +540,10 @@ export class StreamingSessionController {
       this.wsClient.sendResponseCancel(cancelledGen, "otp_submit");
     }
 
+    // M26-FA-H1: snapshot WS gen and non-OTP interrupt counter immediately before REST POST.
     const epochAtStart = this.player.connectionEpoch;
+    const wsGenAtPost = this.player.lastActiveWsGenerationId;
+    const interruptSeqAtPost = this.player.nonOtpInterruptSeq;
     const sessionId = this.state.sessionId;
     this._patchState({ errorMessage: "", isOtpSubmitting: true, uiState: "processing" });
     const { token, signal } = this._beginRequest();
@@ -525,7 +598,8 @@ export class StreamingSessionController {
       if (turn.audio_base64 && !turn.tts_fallback) {
         playedRestAudio = await this.player.playBase64Audio(turn.audio_base64, {
           epoch: epochAtStart,
-          minAcceptedBeforePost,
+          wsGenAtPost,
+          interruptSeqAtPost,
         });
       }
 
@@ -879,22 +953,27 @@ export class StreamingSessionController {
     this._finishGoodbyeDrain();
   }
 
-  _handleWsClose({ code, drainingForClose }) {
+  _handleWsClose({ code, drainingForClose, fatalErrorCode, fatalErrorMessage }) {
     if (this.disposed) return;
+    // M26-FA-M3: fatal client protocol closes reuse code 1000 for WHATWG; never report them as goodbye.
+    if (fatalErrorCode) {
+      this._cleanupOnFatalClose(
+        fatalErrorMessage || `Connection closed due to protocol error (${fatalErrorCode}).`
+      );
+      return;
+    }
     if (drainingForClose && this.drainingForClose) {
       this._handleSessionEnded();
       return;
     }
-    this.player.stopCapture();
-    this._patchState({ isMicActive: false });
     if (code === 1000) {
+      this.player.stopCapture();
+      this._patchState({ isMicActive: false });
       this._finishGoodbyeDrain();
-    } else {
-      this._patchState({
-        errorMessage: `Connection closed unexpectedly (${code}).`,
-        uiState: "error",
-      });
+      return;
     }
+    // M26-FA-L1: clean up player, sessionId, and OTP state on unrecoverable WS close.
+    this._cleanupOnFatalClose(`Connection closed unexpectedly (${code}).`);
   }
 
   _handleFirstAudioPlayed(msg) {
@@ -909,6 +988,15 @@ export class StreamingSessionController {
     const playedMs = Math.round(((msg.renderedSamples || 0) / sr) * 1000);
     if (msg.cancelledGenerationId > 0) {
       this.wsClient.sendPlaybackAck("playback_stopped", msg.cancelledGenerationId, playedMs);
+    }
+    // M26-FA-M4: do not clobber newer processing or active audio UI state from a delayed flushed callback.
+    if (
+      this.state.uiState === "processing" ||
+      this.activeGenerationId > 0 ||
+      this.player.hasActiveBufferSource ||
+      this.player.playbackState === "playing"
+    ) {
+      return;
     }
     this._patchState({ uiState: this.state.isMicActive ? "listening" : "idle" });
   }
