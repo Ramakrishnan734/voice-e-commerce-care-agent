@@ -881,6 +881,53 @@ button:focus-visible {
   color: var(--warning);
 }
 
+.vc-msg-warning {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.74rem;
+  color: var(--warning);
+}
+
+.vc-msg-interim {
+  opacity: 0.78;
+  border-style: dashed;
+}
+
+.vc-streaming-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 8px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+
+.vc-streaming-warning {
+  color: var(--warning);
+}
+
+.vc-btn-resume-audio,
+.vc-btn-stop {
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vc-btn-resume-audio:hover,
+.vc-btn-stop:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
 /* Keyframes */
 @keyframes orb-breathe {
   0%,

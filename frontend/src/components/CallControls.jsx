@@ -3,6 +3,9 @@ export default function CallControls({
   isEnded,
   isRecording,
   isBusy,
+  showStopButton = false,
+  onStopSpeaking,
+  micLabel,
   onStartCall,
   onMicClick,
   onCancelRecording,
@@ -41,12 +44,23 @@ export default function CallControls({
           </button>
         )}
 
+        {showStopButton && onStopSpeaking && (
+          <button
+            type="button"
+            className="vc-btn-stop"
+            onClick={onStopSpeaking}
+            aria-label="Stop speaking"
+          >
+            Stop
+          </button>
+        )}
+
         <button
           type="button"
           className={`vc-mic-btn ${isRecording ? "recording" : ""}`}
           onClick={onMicClick}
           disabled={isBusy}
-          aria-label={isRecording ? "Stop and send" : "Start speaking"}
+          aria-label={micLabel || (isRecording ? "Stop and send" : "Start speaking")}
         >
           {isRecording ? (
             <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">

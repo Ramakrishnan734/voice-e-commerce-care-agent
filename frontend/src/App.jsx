@@ -13,9 +13,11 @@ import CallControls from "./components/CallControls.jsx";
 import ConversationTranscript from "./components/ConversationTranscript.jsx";
 import Header from "./components/Header.jsx";
 import OtpVerificationCard from "./components/OtpVerificationCard.jsx";
+import StreamingApp from "./components/StreamingApp.jsx";
 import SupportContextStrip from "./components/SupportContextStrip.jsx";
 import VoiceOrb from "./components/VoiceOrb.jsx";
 import { useVoiceRecorder } from "./hooks/useVoiceRecorder.js";
+import { isStreamingVoiceEnabled } from "./streaming/featureFlag.js";
 import { INITIAL_OTP_UI_STATE, deriveOtpUiState } from "./utils/otpHelpers.js";
 import {
   INITIAL_SUPPORT_CONTEXT,
@@ -24,7 +26,7 @@ import {
   formatTimestamp,
 } from "./utils/sessionContext.js";
 
-export default function App() {
+function LegacyApp() {
   const [sessionId, setSessionId] = useState(null);
   const [uiState, setUiState] = useState("idle");
   const [healthStatus, setHealthStatus] = useState("checking");
@@ -570,4 +572,8 @@ export default function App() {
       </main>
     </div>
   );
+}
+
+export default function App() {
+  return isStreamingVoiceEnabled() ? <StreamingApp /> : <LegacyApp />;
 }
