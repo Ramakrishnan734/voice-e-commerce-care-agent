@@ -159,4 +159,38 @@ describe("PCMCaptureEngine", () => {
     expect(engine.connectionEpoch).toBe(3);
     expect(engine.frameSamples).toBe(256);
   });
+
+  it("M26-FA-L5: atomic disableAfterFlush flushes tail, echoes flushSeq, disables engine, and emits zero subsequent frames", () => {
+    const emitted = [];
+    const engine = new PCMCaptureEngine({
+      inputSampleRate: 16000,
+      targetSampleRate: 16000,
+      connectionEpoch: 1,
+      postMessage: (msg) => emitted.push(msg),
+    });
+
+    // Partial tail (200 samples < 512 frameSamples)
+    engine.process([[new Float32Array(200).fill(0.25)]]);
+    expect(emitted.filter((m) => m.type === "frame")).toHaveLength(0);
+
+    engine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      reason: "audio_input_end",
+      disableAfterFlush: true,
+      flushSeq: 7,
+    });
+    expect(engine.enabled).toBe(false);
+    expect(emitted.filter((m) => m.type === "frame")).toHaveLength(1);
+    expect(emitted.find((m) => m.type === "flush_ack")).toMatchObject({
+      type: "flush_ack",
+      connectionEpoch: 1,
+      reason: "audio_input_end",
+      flushSeq: 7,
+    });
+
+    // Subsequent audio quanta after atomic disable emit zero frames
+    engine.process([[new Float32Array(1024).fill(0.5)]]);
+    expect(emitted.filter((m) => m.type === "frame")).toHaveLength(1);
+  });
 });

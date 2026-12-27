@@ -86,9 +86,14 @@ function makeHarness(options = {}) {
   const bufferSources = [];
   const trackStops = [];
   const addModuleGates = [];
+  const mainToWorkletQueue = [];
+  const workletToMainQueue = [];
 
   class FakeWebSocket {
     constructor(url) {
+      if (options.wsConstructorThrows) {
+        throw new Error(options.wsConstructorThrows);
+      }
       this.url = url;
       this.readyState = 0;
       this.binaryType = "";
@@ -238,6 +243,9 @@ function makeHarness(options = {}) {
           this.disconnected = true;
         },
         start() {
+          if (options.startBufferSourceThrows) {
+            throw new Error("start_failed_sync");
+          }
           this.started = true;
         },
         stop() {
@@ -267,22 +275,35 @@ function makeHarness(options = {}) {
           this.portClosed = true;
         },
         postMessage: (msg) => {
-          if (this.engine) {
+          if (!this.engine) return;
+          if (options.asyncPorts) {
+            mainToWorkletQueue.push({ node: this, msg });
+          } else {
             this.engine.handleMessage(msg);
           }
         },
       };
+      const deliverFromWorklet = (msg) => {
+        if (options.dropCaptureFlushAck && name === "pcm-capture-processor" && msg.type === "flush_ack") {
+          return;
+        }
+        if (options.asyncPorts) {
+          workletToMainQueue.push({ node: this, msg });
+        } else {
+          this.port.onmessage?.({ data: msg });
+        }
+      };
       if (name === "pcm-playback-processor") {
         this.engine = new PCMPlaybackEngine({
           sampleRate: ctx.sampleRate,
-          postMessage: (msg) => this.port.onmessage?.({ data: msg }),
+          postMessage: deliverFromWorklet,
         });
         playbackEngines.push({ node: this, engine: this.engine });
       } else {
         this.engine = new PCMCaptureEngine({
           inputSampleRate: ctx.sampleRate,
           connectionEpoch: opts?.processorOptions?.connectionEpoch ?? 0,
-          postMessage: (msg) => this.port.onmessage?.({ data: msg }),
+          postMessage: deliverFromWorklet,
         });
         captureEngines.push({ node: this, engine: this.engine });
       }
@@ -290,6 +311,33 @@ function makeHarness(options = {}) {
     connect() {}
     disconnect() {
       this.disconnected = true;
+    }
+  }
+
+  function flushMainToWorklet() {
+    while (mainToWorkletQueue.length > 0) {
+      const item = mainToWorkletQueue.shift();
+      if (!item.node.portClosed) {
+        item.node.engine?.handleMessage(item.msg);
+      }
+    }
+  }
+
+  function flushWorkletToMain() {
+    while (workletToMainQueue.length > 0) {
+      const item = workletToMainQueue.shift();
+      if (!item.node.portClosed) {
+        item.node.port.onmessage?.({ data: item.msg });
+      }
+    }
+  }
+
+  function flushPorts() {
+    let guard = 0;
+    while ((mainToWorkletQueue.length > 0 || workletToMainQueue.length > 0) && guard < 100) {
+      guard += 1;
+      flushMainToWorklet();
+      flushWorkletToMain();
     }
   }
 
@@ -377,11 +425,16 @@ function makeHarness(options = {}) {
     bufferSources,
     trackStops,
     addModuleGates,
+    mainToWorkletQueue,
+    workletToMainQueue,
     fakeMediaDevices,
     api,
     controller,
     renderPlayback,
     makePcmPayload,
+    flushMainToWorklet,
+    flushWorkletToMain,
+    flushPorts,
   };
 }
 
@@ -685,10 +738,13 @@ describe("M26 Tier 2 simulated streaming integration", () => {
     expect(h.controller.wsClient.maxBinaryBytes).toBe(65536);
     expect(h.controller.wsClient.maxJsonBytes).toBe(32768);
 
-    // Wrong JSON version closes cleanly with 1000 (no InvalidAccessError)
+    // Wrong JSON version closes cleanly with 1000 (no InvalidAccessError) and surfaces error UI (M26-FA-M3)
     ws.onmessage({ data: JSON.stringify({ v: 1, type: "ping", session_id: "sess-1", generation_id: 0, seq: 1, ts_ms: 0, payload: {} }) });
     expect(ws.closedWith.code).toBe(1000);
     expect(ws.closedWith.reason).toBe("unsupported_version");
+    expect(h.controller.state.uiState).toBe("error");
+    expect(h.controller.state.errorMessage).toMatch(/Envelope v must be 2/i);
+    expect(h.controller.state.sessionId).toBeNull();
   });
 
   it("M26-AUD-H2 regression: duplicate delayed response.interrupted does not disrupt playing Turn N+1", async () => {
@@ -953,5 +1009,397 @@ describe("M26 Tier 2 simulated streaming integration", () => {
     hLate.renderPlayback(4);
     expect(hLate.controller.player.playbackNode.engine.activeGenerationId).toBe(3);
     expect(hLate.controller.player.playbackNode.engine.minAcceptedGenerationId).toBe(2);
+  });
+
+  it("M26-FA-H1: plays REST OTP audio after naturally drained WS turn, and suppresses only if newer WS gen starts during POST", async () => {
+    // 1. Drain WS Turn 1 normally -> minAccepted stays 0, lastActiveWsGenerationId === 1
+    const h = makeHarness({ otpAudioBase64: btoa("otp-audio") });
+    await h.controller.startCall();
+    await flushMicrotasks();
+    const ws = h.sockets[0];
+    ws.serverOpen();
+    ws.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    ws.serverBinary({ generationId: 1, seq: 1, flags: FLAG_EOS, payload: h.makePcmPayload(960, 0.2) });
+    h.renderPlayback(16);
+    expect(h.controller.player.lastActiveWsGenerationId).toBe(1);
+    expect(h.controller.player.queue.minAcceptedGenerationId).toBe(0);
+    expect(h.controller.activeGenerationId).toBe(0);
+
+    await h.controller.verifyOtp("123456");
+    expect(h.bufferSources).toHaveLength(1);
+    expect(h.bufferSources[0].started).toBe(true);
+    expect(h.controller.state.uiState).toBe("speaking");
+
+    // 2. Newer WS gen starting while REST verifyOtp POST is in-flight suppresses stale REST audio
+    let resolveOtp;
+    const hSup = makeHarness({
+      api: {
+        verifyOtp: vi.fn().mockImplementation(
+          () => new Promise((resolve) => { resolveOtp = resolve; })
+        ),
+      },
+    });
+    await hSup.controller.startCall();
+    await flushMicrotasks();
+    const ws2 = hSup.sockets[0];
+    ws2.serverOpen();
+    ws2.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    ws2.serverBinary({ generationId: 1, seq: 1, flags: FLAG_EOS, payload: hSup.makePcmPayload(960, 0.2) });
+    hSup.renderPlayback(16);
+    const otpPromise = hSup.controller.verifyOtp("654321");
+    ws2.serverBinary({ generationId: 2, seq: 2, payload: hSup.makePcmPayload(960, 0.2) });
+    hSup.renderPlayback(4);
+    resolveOtp({
+      status: "success",
+      response_text: "Verified!",
+      tts_fallback: false,
+      audio_base64: btoa("stale-otp"),
+      structured_data: {},
+    });
+    await otpPromise;
+    expect(hSup.bufferSources).toHaveLength(0);
+  });
+
+  it("M26-FA-M1/L2: preserves REST OTP audio on delayed otp_submitted interrupt, stops on vad_barge_in or Stop button", async () => {
+    const h = makeHarness({ otpAudioBase64: btoa("otp-audio") });
+    await h.controller.startCall();
+    await flushMicrotasks();
+    const ws = h.sockets[0];
+    ws.serverOpen();
+    ws.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    ws.serverBinary({ generationId: 2, seq: 1, payload: h.makePcmPayload(960, 0.3) });
+    h.renderPlayback(4);
+
+    await h.controller.verifyOtp("123456");
+    expect(h.bufferSources).toHaveLength(1);
+    expect(h.bufferSources[0].started).toBe(true);
+    expect(h.bufferSources[0].stopped).toBe(false);
+    expect(h.controller.state.uiState).toBe("speaking");
+
+    // Delayed backend auth.py response.interrupted(reason="otp_submitted") must NOT stop REST OTP audio
+    ws.serverJson("response.interrupted", {
+      cancelled_generation_id: 3,
+      active_generation_id: 4,
+      reason: "otp_submitted",
+    });
+    expect(h.bufferSources[0].stopped).toBe(false);
+    expect(h.controller.player.hasActiveBufferSource).toBe(true);
+    expect(h.controller.state.uiState).toBe("speaking");
+
+    // Visible Stop button stops active REST OTP playback even with activeGenerationId === 0 (M26-FA-L2)
+    expect(h.controller.activeGenerationId).toBe(0);
+    expect(h.controller.stopSpeaking()).toBe(true);
+    expect(h.bufferSources[0].stopped).toBe(true);
+    expect(h.controller.state.uiState).toBe("idle");
+
+    // Genuine vad_barge_in still cancels REST OTP audio
+    h.timers.advance(500);
+    await h.controller.verifyOtp("234567");
+    expect(h.bufferSources).toHaveLength(2);
+    ws.serverJson("response.interrupted", {
+      cancelled_generation_id: 4,
+      active_generation_id: 5,
+      reason: "vad_barge_in",
+    });
+    expect(h.bufferSources[1].stopped).toBe(true);
+    expect(h.controller.player.hasActiveBufferSource).toBe(false);
+  });
+
+  it("M26-FA-M2: newer WS PCM or MP3 stops active REST OTP audio (no overlap), while stale WS frame is ignored", async () => {
+    const h = makeHarness({ otpAudioBase64: btoa("otp-audio") });
+    await h.controller.startCall();
+    await flushMicrotasks();
+    const ws = h.sockets[0];
+    ws.serverOpen();
+    ws.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    ws.serverBinary({ generationId: 2, seq: 1, payload: h.makePcmPayload(960, 0.3) });
+    h.renderPlayback(4);
+
+    await h.controller.verifyOtp("123456");
+    expect(h.bufferSources).toHaveLength(1);
+    expect(h.bufferSources[0].stopped).toBe(false);
+
+    // Stale WS frame (gen=1 < minAccepted=3) must NOT stop REST OTP audio
+    ws.serverBinary({ generationId: 1, seq: 2, payload: h.makePcmPayload(960, 0.3) });
+    expect(h.bufferSources[0].stopped).toBe(false);
+
+    // Accepted newer WS PCM frame (gen=3) stops REST OTP AudioBufferSourceNode immediately
+    ws.serverBinary({ generationId: 3, seq: 3, payload: h.makePcmPayload(960, 0.3) });
+    expect(h.bufferSources[0].stopped).toBe(true);
+    expect(h.controller.player.hasActiveBufferSource).toBe(false);
+    h.renderPlayback(4);
+    expect(h.playbackEngines[0].engine.activeGenerationId).toBe(3);
+
+    // Same guarantee for newer WS MP3 frame stopping REST OTP audio
+    const hMp3 = makeHarness({ otpAudioBase64: btoa("otp-audio-2") });
+    await hMp3.controller.startCall();
+    await flushMicrotasks();
+    const wsMp3 = hMp3.sockets[0];
+    wsMp3.serverOpen();
+    wsMp3.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    wsMp3.serverBinary({ generationId: 2, seq: 1, payload: hMp3.makePcmPayload(960, 0.3) });
+    await hMp3.controller.verifyOtp("123456");
+    expect(hMp3.bufferSources[0].stopped).toBe(false);
+    wsMp3.serverBinary({ codec: CODEC_MP3, generationId: 3, seq: 2, payload: new Uint8Array([0xff, 0xfb]) });
+    expect(hMp3.bufferSources[0].stopped).toBe(true);
+  });
+
+  it("M26-FA-M3/L1: fatal protocol closes surface error (never Call ended), clear session, and recover cleanly on retry/startCall", async () => {
+    const cases = [
+      {
+        name: "json_too_large",
+        send: (ws) => ws.onmessage({ data: JSON.stringify({ v: 2, type: "ping", session_id: "sess-1", generation_id: 0, seq: 1, ts_ms: 0, payload: { pad: "x".repeat(40000) } }) }),
+      },
+      {
+        name: "binary_unsupported_version",
+        send: (ws) => {
+          const bad = new Uint8Array(18);
+          bad[0] = 0x01;
+          bad[1] = 0x02;
+          bad[2] = 0x02;
+          ws.onmessage({ data: bad.buffer });
+        },
+      },
+      {
+        name: "binary_payload_too_large",
+        send: (ws) => {
+          const big = new Uint8Array(16 + 70000);
+          big[0] = 0x02;
+          big[1] = 0x02;
+          big[2] = 0x02;
+          big[7] = 1;
+          big[11] = 1;
+          ws.onmessage({ data: big.buffer });
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const h = makeHarness();
+      await h.controller.startCall();
+      await flushMicrotasks();
+      const ws = h.sockets[0];
+      ws.serverOpen();
+      ws.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+      tc.send(ws);
+      expect(h.controller.state.uiState).toBe("error");
+      expect(h.controller.state.errorMessage.length).toBeGreaterThan(0);
+      expect(h.controller.state.sessionId).toBeNull();
+      expect(h.controller.state.messages.some((m) => m.text === "Call ended")).toBe(false);
+      expect(h.contexts[0].closed).toBe(true);
+
+      // Fresh startCall() reconnects cleanly after fatal protocol error
+      await h.controller.startCall();
+      await flushMicrotasks();
+      expect(h.sockets.length).toBe(2);
+      h.sockets[1].serverOpen();
+      h.sockets[1].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+      expect(h.controller.state.uiState).toBe("idle");
+      expect(h.controller.state.sessionId).toBe("sess-1");
+    }
+
+    // M26-FA-L1: unrecoverable 1006 clears sessionId/OTP and clearError() leaves clean idle state
+    const hDrop = makeHarness();
+    await hDrop.controller.startCall();
+    await flushMicrotasks();
+    hDrop.sockets[0].serverOpen();
+    hDrop.sockets[0].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    hDrop.sockets[0].serverClose(1006);
+    hDrop.timers.advance(500);
+    hDrop.sockets[1].serverClose(1006);
+    hDrop.timers.advance(1000);
+    hDrop.sockets[2].serverClose(1006);
+    hDrop.timers.advance(2000);
+    hDrop.sockets[3].serverClose(1006);
+    expect(hDrop.controller.state.uiState).toBe("error");
+    expect(hDrop.controller.state.sessionId).toBeNull();
+    hDrop.controller.clearError();
+    expect(hDrop.controller.state.uiState).toBe("idle");
+    expect(hDrop.controller.state.sessionId).toBeNull();
+  });
+
+  it("M26-FA-M4/L4/L5/L9 (asyncPorts): preserves processing/speaking on delayed flushed, prevents duplicate IDLE immediate flush, and correlates capture flush_ack", async () => {
+    // 1. M26-FA-M4 Trigger A: delayed flushed during vad.speech_end processing (asyncPorts: true)
+    const hA = makeHarness({ asyncPorts: true });
+    await hA.controller.startCall();
+    await flushMicrotasks();
+    hA.flushPorts();
+    const wsA = hA.sockets[0];
+    wsA.serverOpen();
+    wsA.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    hA.flushPorts();
+    wsA.serverBinary({ generationId: 1, seq: 1, payload: hA.makePcmPayload(960, 0.5) });
+    hA.flushMainToWorklet();
+    hA.renderPlayback(4);
+    hA.flushWorkletToMain();
+    expect(hA.controller.state.uiState).toBe("speaking");
+
+    // Start 5 ms ramp on worklet, do NOT deliver flushed to main yet
+    wsA.serverJson("response.interrupted", { cancelled_generation_id: 1, active_generation_id: 2 });
+    hA.flushMainToWorklet();
+    hA.renderPlayback(4);
+    expect(hA.playbackEngines[0].engine.state).toBe("IDLE");
+    // Turn 2 vad.speech_end moves UI to processing before delayed flushed arrives
+    wsA.serverJson("vad.speech_end", {}, { turnId: "t-2" });
+    expect(hA.controller.state.uiState).toBe("processing");
+    hA.flushWorkletToMain();
+    expect(hA.controller.state.uiState).toBe("processing");
+    expect(wsA.parsedSentJson().some((m) => m.type === "metrics.playback_ack" && m.payload.event === "playback_stopped")).toBe(true);
+
+    // 2. M26-FA-M4 Trigger B: delayed interrupt(1, 2) while MP3 Turn 2 (gen=3) plays with IDLE worklet
+    const hB = makeHarness({ asyncPorts: true });
+    await hB.controller.startCall();
+    await flushMicrotasks();
+    hB.flushPorts();
+    const wsB = hB.sockets[0];
+    wsB.serverOpen();
+    wsB.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    hB.flushPorts();
+    wsB.serverBinary({ codec: CODEC_MP3, generationId: 3, seq: 1, flags: FLAG_EOS, payload: new Uint8Array([0xff, 0xfb]) });
+    await flushMicrotasks(8);
+    expect(hB.controller.state.uiState).toBe("speaking");
+    expect(hB.controller.player.playbackState).toBe("playing");
+    const stopsBeforeB = wsB.parsedSentJson().filter((m) => m.type === "metrics.playback_ack" && m.payload.event === "playback_stopped").length;
+    wsB.serverJson("response.interrupted", { cancelled_generation_id: 1, active_generation_id: 2 });
+    hB.flushPorts();
+    expect(hB.controller.state.uiState).toBe("speaking");
+    expect(hB.controller.player.playbackState).toBe("playing");
+    expect(hB.controller.player.hasActiveBufferSource).toBe(true);
+    expect(hB.playbackEngines[0].engine.minAcceptedGenerationId).toBe(2);
+    expect(wsB.parsedSentJson().filter((m) => m.type === "metrics.playback_ack" && m.payload.event === "playback_stopped")).toHaveLength(stopsBeforeB);
+
+    // 3. M26-FA-L4 (asyncPorts): suspend right after ramp finishes emits exactly ONE playback_stopped ack
+    const hL4 = makeHarness({ asyncPorts: true });
+    await hL4.controller.startCall();
+    await flushMicrotasks();
+    hL4.flushPorts();
+    const wsL4 = hL4.sockets[0];
+    wsL4.serverOpen();
+    wsL4.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    hL4.flushPorts();
+    wsL4.serverBinary({ generationId: 1, seq: 1, payload: hL4.makePcmPayload(960, 0.6) });
+    hL4.flushMainToWorklet();
+    hL4.renderPlayback(4);
+    hL4.flushWorkletToMain();
+    wsL4.serverJson("response.interrupted", { cancelled_generation_id: 1, active_generation_id: 2 });
+    hL4.flushMainToWorklet();
+    // Ramp completes on worklet thread BEFORE flushed reaches main thread
+    hL4.renderPlayback(4);
+    // Main thread sees context suspend and sends immediate: true flush
+    hL4.contexts[0].setState("suspended");
+    hL4.flushPorts();
+    const stopAcks = wsL4.parsedSentJson().filter((m) => m.type === "metrics.playback_ack" && m.payload.event === "playback_stopped");
+    expect(stopAcks).toHaveLength(1);
+
+    // 4. M26-FA-L5 (asyncPorts): atomic disableAfterFlush on delayed ack + timeout waiter cleanup
+    const hL5 = makeHarness({ asyncPorts: true });
+    await hL5.controller.startCall();
+    await flushMicrotasks();
+    hL5.flushPorts();
+    hL5.sockets[0].serverOpen();
+    hL5.sockets[0].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    hL5.flushPorts();
+    await hL5.controller.toggleMic();
+    hL5.flushPorts();
+    const ce = hL5.captureEngines[0].engine;
+    ce.process([[new Float32Array(256).fill(0.2)]]);
+    const stopMicPromise = hL5.controller.toggleMic();
+    hL5.flushMainToWorklet();
+    expect(ce.enabled).toBe(false);
+    // Incoming audio before flush_ack reaches main thread emits zero frames
+    ce.process([[new Float32Array(1024).fill(0.4)]]);
+    hL5.flushWorkletToMain();
+    await stopMicPromise;
+    expect(hL5.controller.state.isMicActive).toBe(false);
+    expect(hL5.controller.player.flushAckWaiters.size).toBe(0);
+
+    // Missing flush_ack cleans up waiter on timeout
+    const hTo = makeHarness({ asyncPorts: true, dropCaptureFlushAck: true });
+    await hTo.controller.startCall();
+    await flushMicrotasks();
+    hTo.flushPorts();
+    hTo.sockets[0].serverOpen();
+    hTo.sockets[0].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    hTo.flushPorts();
+    await hTo.controller.toggleMic();
+    hTo.flushPorts();
+    const toPromise = hTo.controller.toggleMic();
+    hTo.flushPorts();
+    expect(hTo.controller.player.flushAckWaiters.size).toBe(1);
+    hTo.timers.advance(160);
+    await toPromise;
+    expect(hTo.controller.player.flushAckWaiters.size).toBe(0);
+  });
+
+  it("M26-FA-L3/L6/L7: source.start throw, open-1006 flap cap + session.ready reset, ws ctor throw, base64 cap, and stale MP3 count", async () => {
+    // M26-FA-L3: synchronous source.start() throw returns false, skips first_audio_played, ends goodbye immediately
+    const hL3 = makeHarness({ startBufferSourceThrows: true, otpAudioBase64: btoa("abc") });
+    await hL3.controller.startCall();
+    await flushMicrotasks();
+    const wsL3 = hL3.sockets[0];
+    wsL3.serverOpen();
+    wsL3.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    wsL3.serverBinary({ codec: CODEC_MP3, generationId: 1, seq: 1, flags: FLAG_EOS, payload: new Uint8Array([0xff, 0xfb]) });
+    await flushMicrotasks(8);
+    expect(wsL3.parsedSentJson().some((m) => m.type === "metrics.playback_ack" && m.payload.event === "first_audio_played")).toBe(false);
+    hL3.api.verifyOtp.mockResolvedValueOnce({
+      status: "ended",
+      session_ended: true,
+      response_text: "Locked out",
+      tts_fallback: false,
+      audio_base64: btoa("lockout"),
+      structured_data: { locked: true },
+    });
+    await hL3.controller.verifyOtp("000000");
+    expect(hL3.controller.state.uiState).toBe("ended");
+    expect(hL3.contexts[0].closed).toBe(true);
+
+    // M26-FA-L6: repeated open -> 1006 without session.ready caps at 3 retries (4 sockets total)
+    const hFlap = makeHarness();
+    await hFlap.controller.startCall();
+    await flushMicrotasks();
+    for (let i = 0; i < 4; i += 1) {
+      hFlap.sockets[i].serverOpen();
+      hFlap.sockets[i].serverClose(1006);
+      hFlap.timers.advance(2500);
+    }
+    expect(hFlap.sockets).toHaveLength(4);
+    expect(hFlap.controller.state.uiState).toBe("error");
+
+    // Receiving session.ready resets retry budget
+    const hReset = makeHarness();
+    await hReset.controller.startCall();
+    await flushMicrotasks();
+    hReset.sockets[0].serverOpen();
+    hReset.sockets[0].serverClose(1006);
+    hReset.timers.advance(500);
+    hReset.sockets[1].serverOpen();
+    hReset.sockets[1].serverClose(1006);
+    hReset.timers.advance(1000);
+    hReset.sockets[2].serverOpen();
+    hReset.sockets[2].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    expect(hReset.controller.wsClient.reconnectAttempts).toBe(0);
+
+    // Synchronous WebSocket constructor throw is caught cleanly
+    const hCtor = makeHarness({ wsConstructorThrows: "blocked by CSP" });
+    await hCtor.controller.startCall();
+    await flushMicrotasks();
+    expect(hCtor.controller.state.uiState).toBe("error");
+    expect(hCtor.controller.state.errorMessage).toMatch(/CSP/i);
+    expect(hCtor.controller.state.sessionId).toBeNull();
+
+    // M26-FA-L7: oversized MP3 base64 rejected before decode + stale MP3 increments staleDroppedChunks
+    const hL7 = makeHarness({ maxMp3Bytes: 16 });
+    await hL7.controller.startCall();
+    await flushMicrotasks();
+    const wsL7 = hL7.sockets[0];
+    wsL7.serverOpen();
+    wsL7.serverJson("session.ready", { active_generation_id: 2, tts_streaming: true });
+    const decodeSpy = vi.spyOn(hL7.contexts[0], "decodeAudioData");
+    const ok = await hL7.controller.player.playBase64Audio("A".repeat(100));
+    expect(ok).toBe(false);
+    expect(decodeSpy).not.toHaveBeenCalled();
+    wsL7.serverBinary({ codec: CODEC_MP3, generationId: 1, seq: 1, payload: new Uint8Array([0xff, 0xfb]) });
+    expect(hL7.controller.player.getDiagnostics().staleDroppedChunks).toBe(1);
   });
 });

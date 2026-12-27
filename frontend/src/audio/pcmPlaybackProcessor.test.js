@@ -374,4 +374,66 @@ describe("PCMPlaybackEngine", () => {
     expect(engine.currentGenRenderedSamples).toBe(128);
     expect(events.filter((e) => e.type === "flushed")).toHaveLength(0);
   });
+
+  it("M26-FA-M4: fenceOnly flush advances fence silently while IDLE or PLAYING without emitting flushed", () => {
+    const { engine, events } = makeEngine();
+    engine.handleMessage({ type: "reset", connectionEpoch: 1, initialGenerationId: 0 });
+    engine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      minAcceptedGenerationId: 2,
+      cancelledGenerationId: 1,
+      immediate: false,
+      fenceOnly: true,
+    });
+    expect(engine.minAcceptedGenerationId).toBe(2);
+    expect(engine.state).toBe("IDLE");
+    expect(events.filter((e) => e.type === "flushed")).toHaveLength(0);
+
+    pushSamples(engine, { pushSeq: 1, generationId: 4, samples: new Float32Array(1200).fill(0.3) });
+    engine.process(makeStereoOutputs(128), 0.01);
+    expect(engine.state).toBe("PLAYING");
+    engine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      minAcceptedGenerationId: 3,
+      cancelledGenerationId: 2,
+      immediate: false,
+      fenceOnly: true,
+    });
+    expect(engine.minAcceptedGenerationId).toBe(3);
+    expect(engine.state).toBe("PLAYING");
+    expect(engine.activeGenerationId).toBe(4);
+    expect(events.filter((e) => e.type === "flushed")).toHaveLength(0);
+  });
+
+  it("M26-FA-L4: immediate flush while already IDLE with no fence advance or pending flush emits no duplicate flushed", () => {
+    const { engine, events } = makeEngine();
+    engine.handleMessage({ type: "reset", connectionEpoch: 1, initialGenerationId: 0 });
+    pushSamples(engine, { pushSeq: 1, generationId: 1, samples: new Float32Array(1200).fill(0.5) });
+    engine.process(makeStereoOutputs(128), 0.01);
+    engine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      minAcceptedGenerationId: 2,
+      cancelledGenerationId: 1,
+      immediate: false,
+    });
+    // Drain the 5 ms ramp to IDLE
+    for (let i = 0; i < 4; i += 1) {
+      engine.process(makeStereoOutputs(128), 0.02 + i * 0.003);
+    }
+    expect(engine.state).toBe("IDLE");
+    expect(events.filter((e) => e.type === "flushed")).toHaveLength(1);
+
+    // Context suspends immediately after ramp finished -> duplicate immediate flush
+    engine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      minAcceptedGenerationId: 2,
+      cancelledGenerationId: 1,
+      immediate: true,
+    });
+    expect(events.filter((e) => e.type === "flushed")).toHaveLength(1);
+  });
 });
