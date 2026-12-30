@@ -17,6 +17,22 @@ _BACKEND_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 _EPHEMERAL_DEV_OTP_SECRET = secrets.token_hex(32)
 _OTP_SECRET_PLACEHOLDER = "change_me_to_a_32_plus_char_random_secret"
 _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SARVAM_TTS_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
+_SARVAM_TTS_ALLOWED_LANGUAGES = frozenset(
+    {
+        "hi-IN",
+        "bn-IN",
+        "ta-IN",
+        "te-IN",
+        "gu-IN",
+        "kn-IN",
+        "ml-IN",
+        "mr-IN",
+        "pa-IN",
+        "od-IN",
+        "en-IN",
+    }
+)
 _TTS_PCM_SAMPLE_RATES = {
     "pcm_s16le_24k": 24000,
     "pcm_s16le_16k": 16000,
@@ -182,6 +198,19 @@ class Settings(BaseSettings):
     barge_in_cooldown_ms: int = 250
     barge_in_history_patch_enabled: bool = True
 
+    # Pluggable Provider Adapter Matrix (VoiceCare v2 M28 — safe backward-compatible defaults)
+    llm_provider: str = "groq"
+    openai_compat_api_key: Optional[str] = None
+    openai_compat_base_url: str = "https://api.openai.com/v1"
+    openai_compat_model: str = "gpt-4o-mini"
+    sarvam_tts_ws_url: str = "wss://api.sarvam.ai/text-to-speech/ws"
+    sarvam_tts_model: str = "bulbul:v4-flash"
+    sarvam_tts_language: str = "en-IN"
+    sarvam_tts_speaker: str = "simran_en_customer"
+    provider_circuit_breaker_enabled: bool = False
+    provider_circuit_failure_threshold: int = 5
+    provider_circuit_recovery_seconds: float = 30.0
+
     # Live Provider Verification Kill-Switch (MUST remain false by default)
     enable_live_provider_tests: bool = False
 
@@ -215,7 +244,19 @@ class Settings(BaseSettings):
     def _validate_barge_in_history_patch_enabled_switch(cls, value: Any) -> bool:
         return parse_strict_bool_switch(value, var_name="BARGE_IN_HISTORY_PATCH_ENABLED")
 
-    @field_validator("barge_in_min_speech_ms", "barge_in_cooldown_ms", "barge_in_speech_threshold", mode="before")
+    @field_validator("provider_circuit_breaker_enabled", mode="before")
+    @classmethod
+    def _validate_provider_circuit_breaker_switch(cls, value: Any) -> bool:
+        return parse_strict_bool_switch(value, var_name="PROVIDER_CIRCUIT_BREAKER_ENABLED")
+
+    @field_validator(
+        "barge_in_min_speech_ms",
+        "barge_in_cooldown_ms",
+        "barge_in_speech_threshold",
+        "provider_circuit_failure_threshold",
+        "provider_circuit_recovery_seconds",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_for_barge_in_numbers(cls, value: Any, info: Any) -> Any:
         if isinstance(value, bool):
@@ -271,6 +312,9 @@ class Settings(BaseSettings):
                 f"Unsupported WS_DEFAULT_RESPONSE_MODE: '{self.ws_default_response_mode}'"
             )
 
+        stt_provider = self.stt_provider.strip().lower()
+        if stt_provider not in ("groq", "sarvam", "auto", "mock"):
+            raise RuntimeError(f"Unsupported STT_PROVIDER: '{self.stt_provider}'")
         stt_mode = self.stt_mode.strip().lower()
         if stt_mode not in ("auto", "streaming", "batch"):
             raise RuntimeError(f"Unsupported STT_MODE: '{self.stt_mode}'")
@@ -395,7 +439,7 @@ class Settings(BaseSettings):
                 "ELEVENLABS_VOICE_ID must match ^[A-Za-z0-9_-]{1,64}$."
             )
         tts_provider = self.tts_provider.strip().lower()
-        if tts_provider not in ("elevenlabs", "mock"):
+        if tts_provider not in ("elevenlabs", "sarvam", "mock"):
             raise RuntimeError(f"Unsupported TTS_PROVIDER: '{self.tts_provider}'")
         tts_codec = self.tts_output_codec.strip().lower()
         if tts_codec not in ("pcm_s16le_24k", "pcm_s16le_16k", "pcm_s16le_8k", "mp3"):
@@ -479,6 +523,61 @@ class Settings(BaseSettings):
         if not (0 <= self.barge_in_cooldown_ms <= 5000):
             raise RuntimeError("BARGE_IN_COOLDOWN_MS must be in [0, 5000].")
 
+        from app.services.streaming.providers.errors import (
+            validate_openai_compat_base_url,
+            validate_sarvam_tts_ws_url,
+        )
+
+        llm_provider = self.llm_provider.strip().lower()
+        if llm_provider not in ("groq", "openai_compatible", "mock"):
+            raise RuntimeError(f"Unsupported LLM_PROVIDER: '{self.llm_provider}'")
+        compat_model = (self.openai_compat_model or "").strip()
+        if (
+            not compat_model
+            or len(compat_model) > 128
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in compat_model)
+        ):
+            raise RuntimeError(
+                "OPENAI_COMPAT_MODEL must be a non-empty string (<= 128 chars, no control chars)."
+            )
+        try:
+            validate_openai_compat_base_url(
+                self.openai_compat_base_url,
+                is_production=self.is_production,
+            )
+            validate_sarvam_tts_ws_url(
+                self.sarvam_tts_ws_url,
+                is_production=self.is_production,
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if not _SARVAM_TTS_MODEL_RE.fullmatch((self.sarvam_tts_model or "").strip()):
+            raise RuntimeError(
+                "SARVAM_TTS_MODEL must match ^[A-Za-z0-9._:/-]{1,64}$."
+            )
+        if not _VOICE_ID_RE.fullmatch(self.sarvam_tts_speaker or ""):
+            raise RuntimeError(
+                "SARVAM_TTS_SPEAKER must match ^[A-Za-z0-9_-]{1,64}$."
+            )
+        if (self.sarvam_tts_language or "").strip() not in _SARVAM_TTS_ALLOWED_LANGUAGES:
+            raise RuntimeError(
+                f"Unsupported SARVAM_TTS_LANGUAGE: '{self.sarvam_tts_language}'."
+            )
+        if (
+            isinstance(self.provider_circuit_failure_threshold, bool)
+            or not isinstance(self.provider_circuit_failure_threshold, int)
+            or not (1 <= self.provider_circuit_failure_threshold <= 100)
+        ):
+            raise RuntimeError("PROVIDER_CIRCUIT_FAILURE_THRESHOLD must be an integer in [1, 100].")
+        if (
+            isinstance(self.provider_circuit_recovery_seconds, bool)
+            or not math.isfinite(self.provider_circuit_recovery_seconds)
+            or not (1.0 <= self.provider_circuit_recovery_seconds <= 3600.0)
+        ):
+            raise RuntimeError(
+                "PROVIDER_CIRCUIT_RECOVERY_SECONDS must be a finite number in [1.0, 3600.0]."
+            )
+
         if self.is_production:
             if self.enable_live_provider_tests:
                 raise RuntimeError(
@@ -492,9 +591,17 @@ class Settings(BaseSettings):
                 raise RuntimeError(
                     "Mock OTP delivery (OTP_DELIVERY_PROVIDER=mock) is strictly forbidden in production."
                 )
-            if self.streaming_tts_enabled and tts_provider == "mock":
+            if stt_provider == "mock":
                 raise RuntimeError(
-                    "Mock streaming TTS (TTS_PROVIDER=mock) is strictly forbidden in production when STREAMING_TTS_ENABLED=true."
+                    "Mock STT (STT_PROVIDER=mock) is strictly forbidden in production."
+                )
+            if llm_provider == "mock":
+                raise RuntimeError(
+                    "Mock LLM (LLM_PROVIDER=mock) is strictly forbidden in production."
+                )
+            if tts_provider == "mock":
+                raise RuntimeError(
+                    "Mock streaming TTS (TTS_PROVIDER=mock) is strictly forbidden in production."
                 )
             secret = (self.otp_secret_key or "").strip()
             if (

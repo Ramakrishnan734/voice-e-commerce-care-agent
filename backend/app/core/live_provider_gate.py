@@ -12,6 +12,9 @@ _PLACEHOLDER_API_KEYS: frozenset[str] = frozenset(
         "your_elevenlabs_api_key_here",
         "your_sarvam_api_key_here",
         "your_smallest_api_key_here",
+        "your_openai_api_key_here",
+        "your_gemini_api_key_here",
+        "your_openai_compat_api_key_here",
         "changeme",
         "change_me",
     }
