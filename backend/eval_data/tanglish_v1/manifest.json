@@ -1,0 +1,80 @@
+{
+  "dataset_name": "voicecare-tanglish-eval",
+  "dataset_version": "1.0.0",
+  "created_date": "2026-12-30",
+  "license_or_provenance": "VoiceCare-v2-Original-Synthetic",
+  "sha256_jsonl": "f20e606bb1971551206df1e588a43ab4fdace898c972d38ddd2d6c9fe61904d5",
+  "total_examples": 96,
+  "split_counts": {
+    "dev": 32,
+    "test": 64
+  },
+  "scenario_counts": {
+    "address_correction": 5,
+    "ambiguous_request": 6,
+    "auth_otp_clarification": 6,
+    "call_end": 5,
+    "cancellation": 6,
+    "damaged_item": 6,
+    "delayed_delivery": 6,
+    "human_escalation": 5,
+    "missing_order_info": 6,
+    "order_status": 6,
+    "payment_failure": 6,
+    "product_availability": 5,
+    "refund_status": 6,
+    "return_request": 6,
+    "unsupported_request": 5,
+    "warranty_or_replacement": 5,
+    "wrong_item_received": 6
+  },
+  "script_counts": {
+    "english": 20,
+    "latin_tanglish": 37,
+    "mixed_script": 20,
+    "tamil_script": 19
+  },
+  "intent_counts": {
+    "auth": 6,
+    "clarify": 10,
+    "complaint": 17,
+    "goodbye": 5,
+    "order": 28,
+    "out_of_scope": 20,
+    "refund": 10
+  },
+  "difficulty_counts": {
+    "easy": 32,
+    "hard": 32,
+    "medium": 32
+  },
+  "language_pattern_counts": {
+    "english_control": 20,
+    "mixed_script_code_switched": 20,
+    "tamil_monolingual": 19,
+    "tamil_romanized": 6,
+    "tanglish_code_switched": 31
+  },
+  "datasheet_summary": {
+    "motivation": "Offline evaluation fixtures for VoiceCare v2 Tamil-English/Tanglish customer care.",
+    "composition": "96 original synthetic utterances (dev=32, test=64) across 17 scenarios, 7 intents, 4 scripts, and 5 language patterns.",
+    "collection_process": "Hand-authored synthetic text fixtures; zero live user recordings or scraped corpora.",
+    "annotation_status": "author_labeled_unverified_by_native_panel",
+    "intended_uses": [
+      "Schema, normalization, duplicate, variant-leakage, and PII gate testing",
+      "Offline routing, auth policy, grounding, redaction, and sanitizer evaluation",
+      "Deterministic baseline comparison before future human-validated/live benchmarks"
+    ],
+    "out_of_scope_uses": [
+      "Claiming production Tamil or Tanglish ASR/LLM fluency",
+      "Replacing native-speaker annotated gold holdouts",
+      "Training or fine-tuning commercial models on unverified synthetic labels"
+    ],
+    "pii_policy": "Reserved synthetic IDs only (ORD-9XXX, CMP-9XXX, REF-9XXX, 555010XXXX); recursive all-field PII scan passed with 0 hits.",
+    "known_limitations": [
+      "Text fixtures only — no acoustic waveforms, background noise, or real speech disfluencies.",
+      "Not independently reviewed by a multi-annotator native Tamil-English panel.",
+      "Small sample size (dev=32, test=64; missing_item n=1) unsuitable for statistical significance claims."
+    ]
+  }
+}
