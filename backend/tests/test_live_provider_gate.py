@@ -66,6 +66,16 @@ def test_missing_or_placeholder_credentials_block_when_switch_enabled(monkeypatc
     assert res_el.allowed is False
     assert res_el.reason == "Skipped: ELEVENLABS_API_KEY not configured"
 
+    for env_var, placeholder in (
+        ("OPENAI_API_KEY", "your_openai_api_key_here"),
+        ("GEMINI_API_KEY", "your_gemini_api_key_here"),
+        ("OPENAI_COMPAT_API_KEY", "your_openai_compat_api_key_here"),
+    ):
+        monkeypatch.setenv(env_var, placeholder)
+        res = evaluate_live_provider_gate(provider_name="openai_compatible", api_key_env_var=env_var)
+        assert res.allowed is False
+        assert res.reason == f"Skipped: {env_var} not configured"
+
 
 @pytest.mark.parametrize("bad_value", ["yes", "no", "1", "0", "on", "off", "maybe", "TRUE1", 1, 0])
 def test_invalid_switch_values_fail_safely(bad_value) -> None:

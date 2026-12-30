@@ -1597,4 +1597,42 @@ describe("M27 Audit Remediation Regressions (M1-M4, L1-L4)", () => {
     });
     expect(negCalWf.warnings).toContain("negative_duration");
   });
+
+  it("M28: accepts openai_compatible, openai, and gemini LLM providers and propagates metadata.provider", () => {
+    for (const providerName of ["openai_compatible", "openai", "gemini"]) {
+      const sanitized = sanitizeLatencyMetadata({ provider: providerName });
+      expect(sanitized.provider).toBe(providerName);
+
+      const timers = createFakeTimers(0);
+      const tracker = new LatencyTracker({ nowFn: timers.nowFn, wallNowFn: timers.wallNowFn });
+      tracker.onEpochChange(1);
+      tracker.recordResponseEvent(
+        "turn.agent_result",
+        { turn_id: `t-${providerName}`, generation_id: 1, ts_ms: 100, payload: {} },
+        1
+      );
+      tracker.recordResponseEvent(
+        "llm.response_start",
+        {
+          turn_id: `t-${providerName}`,
+          generation_id: 1,
+          ts_ms: 110,
+          payload: { provider: providerName, mode: "llm_stream" },
+        },
+        1
+      );
+      tracker.recordResponseEvent(
+        "llm.response_end",
+        {
+          turn_id: `t-${providerName}`,
+          generation_id: 1,
+          ts_ms: 180,
+          payload: { provider: providerName, ttft_ms: 25, total_ms: 70 },
+        },
+        1
+      );
+      const wf = tracker.getSnapshot().latestTurn;
+      expect(wf.providers.llm).toBe(providerName);
+    }
+  });
 });
