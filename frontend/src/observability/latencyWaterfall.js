@@ -996,7 +996,7 @@ export function buildTurnWaterfall(turn, sessionCalibration = null) {
     startedAtWallMs: turn.startedAtWallMs,
     providers: {
       stt: sttFinal?.metadata?.provider || sttPartial?.metadata?.provider || wfMeta.stt_provider || null,
-      llm: wfMeta.llm_provider || null,
+      llm: llmStart?.metadata?.provider || llmEnd?.metadata?.provider || wfMeta.llm_provider || null,
       tts: ttsStart?.metadata?.provider || ttsEnd?.metadata?.provider || wfMeta.tts_provider || null,
     },
     responseMode: agentRes?.metadata?.response_mode_effective || llmStart?.metadata?.mode || wfMeta.mode || null,

@@ -773,6 +773,7 @@ export class LatencyTracker {
         clockDomain: CLOCK_DOMAINS.FRONTEND_MONOTONIC,
         metadata: {
           mode: payload.mode,
+          provider: payload.provider,
         },
       });
     }
@@ -808,6 +809,7 @@ export class LatencyTracker {
         source: "ws_control",
         clockDomain: CLOCK_DOMAINS.FRONTEND_MONOTONIC,
         metadata: {
+          provider: payload.provider,
           ttft_ms: payload.ttft_ms,
           total_ms: payload.total_ms,
           grounded: payload.grounded,

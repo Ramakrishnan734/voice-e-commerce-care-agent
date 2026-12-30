@@ -167,7 +167,7 @@ export const BOTTLENECK_CANDIDATE_STAGE_IDS = new Set([
   "otp_audio_startup",
 ]);
 
-const PROVIDER_RE = /^(groq|groq_whisper|sarvam|smallest|elevenlabs|mock|deterministic|unknown|none)$/;
+const PROVIDER_RE = /^(groq|groq_whisper|sarvam|smallest|elevenlabs|openai_compatible|openai|gemini|mock|deterministic|unknown|none)$/;
 const TOKEN_CODE_RE = /^[a-zA-Z0-9_.:-]{1,64}$/;
 const TURN_ID_TOKEN_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
