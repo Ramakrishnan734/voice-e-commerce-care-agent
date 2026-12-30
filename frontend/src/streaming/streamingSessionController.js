@@ -14,6 +14,7 @@ import {
   verifyOtp,
 } from "../api/voiceApi.js";
 import { StreamingAudioPlayer } from "../audio/streamingAudioPlayer.js";
+import { LatencyTracker } from "../observability/latencyTracker.js";
 import { INITIAL_OTP_UI_STATE, deriveOtpUiState } from "../utils/otpHelpers.js";
 import {
   INITIAL_SUPPORT_CONTEXT,
@@ -21,10 +22,12 @@ import {
   extractSupportContext,
   formatTimestamp,
 } from "../utils/sessionContext.js";
+import { FLAG_FIRST_AUDIO_CHUNK } from "./protocol.js";
 import { WsVoiceClient } from "./wsVoiceClient.js";
 
 export const GOODBYE_DRAIN_FALLBACK_MS = 12000;
 export const STOP_DEBOUNCE_MS = 200;
+const MAX_FLUSH_REASONS = 32;
 
 export function createInitialStreamingState() {
   return {
@@ -43,6 +46,7 @@ export function createInitialStreamingState() {
     errorMessage: "",
     warningMessage: "",
     lastLatency: null,
+    latencySnapshot: null,
     capabilities: null,
   };
 }
@@ -92,8 +96,17 @@ export class StreamingSessionController {
     this.ttsMetadataByGen = new Map();
     // Backend M24 emits no wire signal on tts_audio_start_rejected, so no separate set is tracked.
     this.streamBuffersByGen = new Map();
+    // M27-ARCH-R3-M1: FIFO-capped per-gen flush reasons; NOT pruned inside _evictPerGenMaps().
+    this._flushReasonByGen = new Map();
     this.pendingTokenRaf = null;
     this.dirtyTokenGens = new Set();
+
+    this.latencyTracker =
+      options.latencyTracker ??
+      new LatencyTracker({
+        nowFn: this.nowFn,
+        wallNowFn: options.wallNowFn,
+      });
 
     this.player =
       options.player ??
@@ -118,13 +131,62 @@ export class StreamingSessionController {
       new WsVoiceClient({
         ...options.wsOptions,
         onEpochChange: (epoch, meta) => this._handleEpochChange(epoch, meta),
-        onSessionReady: (env) => this._handleSessionReady(env),
-        onControlEvent: (env) => this._handleControlEvent(env),
-        onBinaryFrame: (frame) => this._handleBinaryFrame(frame),
+        onSocketOpen: ({ epoch }) =>
+          this.latencyTracker.recordSessionEvent("ws.open", {
+            connectionEpoch: epoch,
+            component: "frontend_ws",
+            stage: "ws_connect",
+            source: "local_hook",
+          }),
+        onSessionStartSent: ({ epoch }) =>
+          this.latencyTracker.recordSessionEvent("ws.session_start_sent", {
+            connectionEpoch: epoch,
+            component: "frontend_ws",
+            stage: "ws_connect",
+            source: "local_hook",
+          }),
+        onHeartbeatPong: (cal) => this.latencyTracker.recordHeartbeatPong(cal),
+        onTransientClose: ({ epoch, code }) => {
+          this.latencyTracker.clearCalibration();
+          this.latencyTracker.recordSessionEvent("ws.close", {
+            connectionEpoch: epoch,
+            component: "frontend_ws",
+            stage: "ws_connect",
+            source: "local_hook",
+            metadata: { close_code: code, is_reconnect: true },
+          });
+        },
+        onReconnectScheduled: ({ epoch, attempt, delayMs, code }) =>
+          this.latencyTracker.recordSessionEvent("ws.reconnect_scheduled", {
+            connectionEpoch: epoch,
+            component: "frontend_ws",
+            stage: "ws_connect",
+            source: "local_hook",
+            metadata: { attempt, delay_ms: delayMs, close_code: code, is_reconnect: true },
+          }),
+        onSessionReady: (env, epoch) => this._handleSessionReady(env, epoch),
+        onControlEvent: (env, epoch) => this._handleControlEvent(env, epoch),
+        onBinaryFrame: (frame, epoch) => this._handleBinaryFrame(frame, epoch),
         onStateChange: (wsState) => this._patchState({ wsState }),
         onClose: (info) => this._handleWsClose(info),
         onProtocolError: (err) => this._handleProtocolError(err),
       });
+  }
+
+  _setFlushReason(generationId, reason) {
+    if (!Number.isInteger(generationId) || generationId <= 0 || !reason) return;
+    if (this._flushReasonByGen.has(generationId)) {
+      this._flushReasonByGen.delete(generationId);
+    }
+    this._flushReasonByGen.set(generationId, reason);
+    while (this._flushReasonByGen.size > MAX_FLUSH_REASONS) {
+      const oldest = this._flushReasonByGen.keys().next().value;
+      this._flushReasonByGen.delete(oldest);
+    }
+  }
+
+  _latencyPatch() {
+    return { latencySnapshot: this.latencyTracker.getSnapshot() };
   }
 
   subscribe(listener) {
@@ -147,6 +209,7 @@ export class StreamingSessionController {
   resetForMount() {
     this.disposed = false;
     this.micTogglePending = false;
+    this.latencyTracker.resetForMount();
   }
 
   async refreshHealth() {
@@ -192,6 +255,7 @@ export class StreamingSessionController {
     this.ttsMetadataByGen.clear();
     this.streamBuffersByGen.clear();
     this.hasActiveAudioForGen.clear();
+    this._flushReasonByGen.clear();
     this.activeGenerationId = 0;
     this.activeTurnId = null;
   }
@@ -253,6 +317,7 @@ export class StreamingSessionController {
     this.micTogglePending = false;
     this.player.dispose();
     this._clearPerEpochMaps();
+    this.latencyTracker.finalizeOpenTurns("goodbye");
     this._patchState((prev) => ({
       sessionId: null,
       isMicActive: false,
@@ -264,6 +329,7 @@ export class StreamingSessionController {
       otpState: INITIAL_OTP_UI_STATE,
       devMockOtp: null,
       uiState: "ended",
+      ...this._latencyPatch(),
       messages: [
         ...prev.messages,
         { role: "system", text: "Call ended", timestamp: formatTimestamp() },
@@ -279,6 +345,7 @@ export class StreamingSessionController {
     this.micTogglePending = false;
     this.player.dispose();
     this._clearPerEpochMaps();
+    this.latencyTracker.finalizeOpenTurns("fatal_close");
     this._patchState({
       sessionId: null,
       isMicActive: false,
@@ -290,6 +357,7 @@ export class StreamingSessionController {
       otpState: INITIAL_OTP_UI_STATE,
       devMockOtp: null,
       uiState: "error",
+      ...this._latencyPatch(),
     });
   }
 
@@ -301,6 +369,13 @@ export class StreamingSessionController {
     this.drainingForClose = false;
     this.pendingSessionEndedClose = false;
     this.micTogglePending = false;
+    // Reset latency tracker BEFORE wsClient.close() and unlockOnUserGesture() so sync audio errors are retained.
+    this.latencyTracker.resetForNewCall();
+    this.latencyTracker.recordSessionEvent("session.start_requested", {
+      component: "frontend_session",
+      stage: "session_setup",
+      source: "local_hook",
+    });
     this.wsClient.close({ sendSessionEnd: false, suppressCallback: true });
     this.player.dispose();
     this.player.resetForNewCall();
@@ -325,15 +400,29 @@ export class StreamingSessionController {
     } catch (err) {
       if (this.abortController?.signal === signal) this.abortController = null;
       if (this.disposed || token !== this.callToken || err?.name === "AbortError") return false;
+      this.latencyTracker.recordSessionEvent("session.create_failed", {
+        component: "frontend_session",
+        stage: "session_setup",
+        source: "rest_api",
+        metadata: { error_code: err?.status ? `http_${err.status}` : "session_create_failed" },
+      });
       await this.refreshHealth();
       if (this.disposed || token !== this.callToken) return false;
       this.player.dispose();
       this._patchState({
         errorMessage: err?.message || "Could not start the call. Backend may be unavailable.",
         uiState: "error",
+        ...this._latencyPatch(),
       });
       return false;
     }
+
+    this.latencyTracker.setSessionId(session.session_id);
+    this.latencyTracker.recordSessionEvent("session.created", {
+      component: "frontend_session",
+      stage: "session_setup",
+      source: "rest_api",
+    });
 
     this._patchState({
       sessionId: session.session_id,
@@ -342,6 +431,7 @@ export class StreamingSessionController {
       devMockOtp: null,
       messages: [{ role: "system", text: "Call started", timestamp: formatTimestamp() }],
       lastLatency: null,
+      ...this._latencyPatch(),
       uiState: "idle",
     });
 
@@ -364,6 +454,13 @@ export class StreamingSessionController {
     this.wsClient.close({ sendSessionEnd: true, reason: "user_hangup" });
     this.player.dispose();
     this._clearPerEpochMaps();
+    this.latencyTracker.finalizeOpenTurns("user_hangup");
+    this.latencyTracker.recordSessionEvent("session.ended", {
+      component: "frontend_session",
+      stage: "session",
+      source: "local_hook",
+      metadata: { reason: "user_hangup" },
+    });
 
     this._patchState((prev) => ({
       sessionId: null,
@@ -376,6 +473,7 @@ export class StreamingSessionController {
       otpState: INITIAL_OTP_UI_STATE,
       devMockOtp: null,
       uiState: "ended",
+      ...this._latencyPatch(),
       messages: [
         ...prev.messages,
         { role: "system", text: "Call ended", timestamp: formatTimestamp() },
@@ -399,8 +497,12 @@ export class StreamingSessionController {
 
     try {
       if (this.state.isMicActive) {
+        this.latencyTracker.recordCaptureEvent("capture.start_flush");
         const acked = await this.player.flushCaptureAndWait("audio_input_end", 150, {
           disableAfterFlush: true,
+        });
+        this.latencyTracker.recordCaptureEvent("capture.flush_completed", {
+          metadata: { acked: Boolean(acked) },
         });
         if (!acked) {
           this.player.setCaptureEnabled(false);
@@ -408,7 +510,11 @@ export class StreamingSessionController {
         if (this.disposed || !this.state.sessionId || this.drainingForClose || !this.state.isMicActive) {
           return false;
         }
-        this.wsClient.sendAudioInputEnd("manual_stop");
+        if (this.wsClient.sendAudioInputEnd("manual_stop")) {
+          this.latencyTracker.recordCaptureEvent("capture.input_end_sent", {
+            metadata: { reason: "manual_stop" },
+          });
+        }
         this._patchState({
           isMicActive: false,
           uiState: this.state.uiState === "listening" ? "processing" : this.state.uiState,
@@ -416,16 +522,25 @@ export class StreamingSessionController {
         return false;
       }
 
+      this.latencyTracker.recordCaptureEvent("capture.start_requested");
       const started = await this.player.startCapture();
       if (this.disposed || !this.state.sessionId || this.drainingForClose) {
         if (started) this.player.stopCapture();
+        this.latencyTracker.recordCaptureEvent("capture.cancelled", {
+          metadata: { reason: "session_ended" },
+        });
         return false;
       }
       if (started) {
+        this.latencyTracker.recordCaptureEvent("capture.ready");
         this._patchState({
           isMicActive: true,
           errorMessage: "",
           uiState: this.player.playbackState === "playing" ? "speaking" : "listening",
+        });
+      } else {
+        this.latencyTracker.recordCaptureEvent("capture.cancelled", {
+          metadata: { reason: "start_failed" },
         });
       }
       return started;
@@ -436,11 +551,15 @@ export class StreamingSessionController {
 
   cancelMicInput() {
     if (this.disposed || !this.state.isMicActive) return false;
+    this.latencyTracker.recordCaptureEvent("capture.cancelled", {
+      metadata: { reason: "cancel" },
+    });
     this.player.flushCapture("cancel", { disableAfterFlush: true });
     this._patchState({
       isMicActive: false,
       interimTranscript: "",
       uiState: this.player.playbackState === "playing" ? "speaking" : "idle",
+      ...this._latencyPatch(),
     });
     return true;
   }
@@ -456,12 +575,17 @@ export class StreamingSessionController {
       // M26-FA-L2: allow visible Stop button to stop active REST OTP AudioBufferSourceNode.
       if (this.player.hasActiveBufferSource) {
         this.lastStopSentAt = now;
+        if (this.player.isRestOtpPlaying) {
+          // Emit otp.audio_stopped BEFORE stopActiveBufferSource() and _finishGoodbyeDrain() (M27-ARCH-R3-L1).
+          this.latencyTracker.closePlayingOtpStopped("user_stop");
+        }
         this.player.stopActiveBufferSource();
         if (this.pendingSessionEndedClose && this.drainingForClose) {
           this._finishGoodbyeDrain();
         } else {
           this._patchState({
             uiState: this.state.isMicActive ? "listening" : "idle",
+            ...this._latencyPatch(),
           });
         }
         return true;
@@ -470,16 +594,35 @@ export class StreamingSessionController {
     }
     this.lastStopSentAt = now;
     this.activeGenerationId = 0;
+    const epoch = this.wsClient.connectionEpoch;
+    this.latencyTracker.recordUserStop(cancelledGen, epoch);
 
-    this.player.cancelAndFlush({
+    const wasPlayingRestOtp = this.player.isRestOtpPlaying;
+    const preMp3BufferGen = this.player.activeBufferSourceGen;
+    const flushResult = this.player.cancelAndFlush({
       cancelledGenerationId: cancelledGen,
       minAcceptedGenerationId: cancelledGen + 1,
       reason: "user_stop",
     });
+    if (!flushResult.noop) {
+      if (this.player.playbackNode) {
+        this._setFlushReason(cancelledGen, "user_stop");
+      }
+      if (wasPlayingRestOtp && !this.player.isRestOtpPlaying) {
+        this.latencyTracker.closePlayingOtpStopped("user_stop");
+      }
+      if (preMp3BufferGen === cancelledGen && !this.player.playbackNode) {
+        this.latencyTracker.recordPlaybackEvent("playback.stopped", cancelledGen, epoch, {
+          source: "local_hook",
+          metadata: { reason: "user_stop", note: "mp3_buffer_stopped_sync", ramp_completed: false },
+        });
+      }
+    }
     this._evictPerGenMaps(cancelledGen + 1);
     this.wsClient.sendResponseCancel(cancelledGen, "user_stop");
     this._patchState({
       uiState: this.state.isMicActive ? "listening" : "idle",
+      ...this._latencyPatch(),
     });
     return true;
   }
@@ -531,11 +674,28 @@ export class StreamingSessionController {
     const minAcceptedBeforePost = cancelledGen > 0 ? cancelledGen + 1 : this.player.queue.minAcceptedGenerationId;
     if (cancelledGen > 0) {
       this.activeGenerationId = 0;
-      this.player.cancelAndFlush({
+      const epoch = this.wsClient.connectionEpoch;
+      const wasPlayingRestOtp = this.player.isRestOtpPlaying;
+      const preMp3BufferGen = this.player.activeBufferSourceGen;
+      const flushResult = this.player.cancelAndFlush({
         cancelledGenerationId: cancelledGen,
         minAcceptedGenerationId: minAcceptedBeforePost,
         reason: "otp_submit",
       });
+      if (!flushResult.noop) {
+        if (this.player.playbackNode) {
+          this._setFlushReason(cancelledGen, "otp_submit");
+        }
+        if (wasPlayingRestOtp && !this.player.isRestOtpPlaying) {
+          this.latencyTracker.closePlayingOtpStopped("otp_submit");
+        }
+        if (preMp3BufferGen === cancelledGen && !this.player.playbackNode) {
+          this.latencyTracker.recordPlaybackEvent("playback.stopped", cancelledGen, epoch, {
+            source: "local_hook",
+            metadata: { reason: "otp_submit", note: "mp3_buffer_stopped_sync", ramp_completed: false },
+          });
+        }
+      }
       this._evictPerGenMaps(minAcceptedBeforePost);
       this.wsClient.sendResponseCancel(cancelledGen, "otp_submit");
     }
@@ -545,6 +705,7 @@ export class StreamingSessionController {
     const wsGenAtPost = this.player.lastActiveWsGenerationId;
     const interruptSeqAtPost = this.player.nonOtpInterruptSeq;
     const sessionId = this.state.sessionId;
+    this.latencyTracker.recordOtpRequestStarted(kind);
     this._patchState({ errorMessage: "", isOtpSubmitting: true, uiState: "processing" });
     const { token, signal } = this._beginRequest();
 
@@ -555,6 +716,8 @@ export class StreamingSessionController {
           : await this.api.resendOtp(sessionId, undefined, { signal });
       if (this.abortController?.signal === signal) this.abortController = null;
       if (this.disposed || token !== this.callToken) return;
+
+      this.latencyTracker.recordOtpResponseReceived(turn);
 
       const now = formatTimestamp();
       const category = classifyMessageCategory(turn);
@@ -572,6 +735,7 @@ export class StreamingSessionController {
         supportContext: extractSupportContext(prev.supportContext, turn),
         otpState: nextOtp,
         devMockOtp: shouldClearMock ? null : prev.devMockOtp,
+        ...this._latencyPatch(),
         messages: [
           ...prev.messages,
           {
@@ -601,11 +765,20 @@ export class StreamingSessionController {
           wsGenAtPost,
           interruptSeqAtPost,
         });
+        if (playedRestAudio) {
+          this.latencyTracker.recordOtpAudioPlayStarted();
+        } else if (this.latencyTracker.inFlightOtpTurnKey) {
+          this.latencyTracker.recordOtpAudioPlaySkipped("player_returned_false");
+        }
+      } else {
+        this.latencyTracker.finalizeInFlightOtpWithoutAudio({
+          ttsFallback: Boolean(turn.tts_fallback),
+        });
       }
 
       if (this.disposed || token !== this.callToken) return;
       if (playedRestAudio) {
-        this._patchState({ uiState: "speaking" });
+        this._patchState({ uiState: "speaking", ...this._latencyPatch() });
         if (turn.session_ended) {
           // Wait for REST lockout/goodbye audio to finish playing instead of cutting off (M26-AUD-M2).
           this.drainingForClose = true;
@@ -627,14 +800,20 @@ export class StreamingSessionController {
       } else {
         this._patchState({
           uiState: this.state.isMicActive ? "listening" : "idle",
+          ...this._latencyPatch(),
         });
       }
     } catch (err) {
       if (this.abortController?.signal === signal) this.abortController = null;
       if (this.disposed || token !== this.callToken || err?.name === "AbortError") return;
+      this.latencyTracker.recordOtpRequestFailed({
+        httpStatus: typeof err?.status === "number" ? err.status : null,
+        errorCode: err?.status === 404 ? "session_expired" : "request_failed",
+      });
       if (err?.status === 404) {
         this.wsClient.close({ sendSessionEnd: false, suppressCallback: true });
         this.player.dispose();
+        this.latencyTracker.finalizeOpenTurns("session_expired");
         this._patchState({
           sessionId: null,
           isMicActive: false,
@@ -643,6 +822,7 @@ export class StreamingSessionController {
           devMockOtp: null,
           errorMessage: "This call session has expired. Please start a new call.",
           uiState: "error",
+          ...this._latencyPatch(),
         });
       } else {
         this.refreshHealth().catch(() => {});
@@ -650,6 +830,7 @@ export class StreamingSessionController {
           isOtpSubmitting: false,
           errorMessage: err?.message || "Could not process your request.",
           uiState: "error",
+          ...this._latencyPatch(),
         });
       }
     }
@@ -663,32 +844,57 @@ export class StreamingSessionController {
     return this._submitOtpAction("resend");
   }
 
-  _handleEpochChange(epoch) {
+  _handleEpochChange(epoch, meta) {
     this._clearPerEpochMaps();
     this.player.resetEpoch(epoch, 0);
+    this.latencyTracker.onEpochChange(epoch, meta);
   }
 
-  _handleSessionReady(env) {
+  _handleSessionReady(env, epoch = this.wsClient.connectionEpoch) {
     const payload = env.payload || {};
     const initialGen =
       typeof payload.active_generation_id === "number" ? payload.active_generation_id : 0;
     this._clearPerEpochMaps();
-    this.player.resetEpoch(this.wsClient.connectionEpoch, initialGen);
+    this.player.resetEpoch(epoch, initialGen);
+    this.latencyTracker.recordSessionEvent("ws.session_ready", {
+      connectionEpoch: epoch,
+      backendMonotonicMs: env?.ts_ms ?? null,
+      component: "backend_session",
+      stage: "ws_connect",
+      source: "ws_control",
+      metadata: {
+        tts_streaming: Boolean(payload.tts_streaming),
+        vad_enabled: Boolean(payload.vad_enabled),
+        barge_in_enabled: Boolean(payload.barge_in_enabled),
+      },
+    });
     this._patchState({
       capabilities: payload,
       warningMessage: "",
       uiState: this.state.isMicActive ? "listening" : "idle",
+      ...this._latencyPatch(),
     });
   }
 
-  _handleBinaryFrame(frame) {
+  _handleBinaryFrame(frame, epoch = this.wsClient.connectionEpoch) {
     if (this.disposed) return;
+    const wasPlayingRestOtp = this.player.isRestOtpPlaying;
     const result = this.player.handleBinaryFrame(frame);
+    // Check implicitAdvanceFrom BEFORE !result?.accepted (immediate overflow without EOS).
+    if (result?.implicitAdvanceFrom != null && this.player.playbackNode) {
+      this._setFlushReason(result.implicitAdvanceFrom, "implicit_advance");
+    }
+    if (wasPlayingRestOtp && !this.player.isRestOtpPlaying) {
+      this.latencyTracker.closePlayingOtpStopped("preempted_by_ws");
+    }
     if (!result?.accepted) return;
     if (frame.generationId >= this.player.queue.minAcceptedGenerationId) {
       if (!result.overflowed && frame.payload && frame.payload.byteLength > 0) {
         this.activeGenerationId = Math.max(this.activeGenerationId, frame.generationId);
         this.hasActiveAudioForGen.add(frame.generationId);
+        this.latencyTracker.recordBinaryAudioChunk(frame, epoch, {
+          flagFirstAudioChunk: Boolean(frame.flags & FLAG_FIRST_AUDIO_CHUNK),
+        });
       }
     }
   }
@@ -711,32 +917,55 @@ export class StreamingSessionController {
     });
   }
 
-  _handleControlEvent(env) {
+  _handleControlEvent(env, epoch = this.wsClient.connectionEpoch) {
     if (this.disposed) return;
     const { type, generation_id: genId, payload = {} } = env;
 
     if (type === "response.interrupted") {
       const cancelledGen = payload.cancelled_generation_id;
       const activeGen = payload.active_generation_id;
+      const wasPlayingRestOtp = this.player.isRestOtpPlaying;
+      const preMp3BufferGen = this.player.activeBufferSourceGen;
+      const reason = payload.reason || payload.trigger_source || "response_interrupted";
       const flushResult = this.player.cancelAndFlush({
         activeGenerationId: activeGen,
         cancelledGenerationId: cancelledGen,
-        reason: payload.reason || payload.trigger_source || "response_interrupted",
+        reason,
       });
       this._evictPerGenMaps(flushResult.minAcceptedGenerationId);
       if (this.activeGenerationId < flushResult.minAcceptedGenerationId) {
         this.activeGenerationId = 0;
       }
+      this.latencyTracker.recordResponseInterrupted(env, epoch);
       if (flushResult.noop) {
         return;
       }
+      if (this.player.playbackNode) {
+        this._setFlushReason(cancelledGen, reason);
+      }
+      if (wasPlayingRestOtp && !this.player.isRestOtpPlaying) {
+        this.latencyTracker.closePlayingOtpStopped(payload.reason || "response_interrupted");
+      }
+      if (
+        Number.isInteger(cancelledGen) &&
+        cancelledGen > 0 &&
+        preMp3BufferGen === cancelledGen &&
+        !this.player.playbackNode
+      ) {
+        this.latencyTracker.recordPlaybackEvent("playback.stopped", cancelledGen, epoch, {
+          source: "local_hook",
+          metadata: { reason, note: "mp3_buffer_stopped_sync", ramp_completed: false },
+        });
+      }
       this._patchState({
         uiState: this.state.isMicActive ? "listening" : "idle",
+        ...this._latencyPatch(),
       });
       return;
     }
 
     if (type === "turn.superseded") {
+      this.latencyTracker.recordTurnSuperseded(env, epoch);
       // Match strictly by discarded_turn_id (never envelope generation_id, §2.2).
       if (
         payload.discarded_turn_id &&
@@ -747,29 +976,42 @@ export class StreamingSessionController {
         this.activeTurnId = null;
         this._patchState({
           uiState: this.state.isMicActive ? "listening" : "idle",
+          ...this._latencyPatch(),
         });
       }
       return;
     }
 
     if (type === "vad.speech_start") {
+      this.latencyTracker.recordVadEvent("vad.speech_start", env, epoch, {
+        vadEnabled: Boolean(this.state.capabilities?.vad_enabled),
+      });
       this._patchState({ uiState: "listening" });
       return;
     }
 
     if (type === "vad.speech_end") {
       this.activeTurnId = env.turn_id ?? this.activeTurnId;
+      this.latencyTracker.recordVadEvent("vad.speech_end", env, epoch, {
+        vadEnabled: Boolean(this.state.capabilities?.vad_enabled),
+      });
       this._patchState({ uiState: "processing" });
       return;
     }
 
     if (type === "transcript.partial") {
+      this.latencyTracker.recordSttEvent("partial", env, epoch, {
+        vadEnabled: Boolean(this.state.capabilities?.vad_enabled),
+      });
       this._patchState({ interimTranscript: payload.text || "" });
       return;
     }
 
     if (type === "transcript.final") {
       const text = payload.text || "";
+      this.latencyTracker.recordSttEvent("final", env, epoch, {
+        vadEnabled: Boolean(this.state.capabilities?.vad_enabled),
+      });
       this._patchState((prev) => ({
         interimTranscript: "",
         messages: text
@@ -780,20 +1022,43 @@ export class StreamingSessionController {
     }
 
     if (type === "session.error") {
+      this.latencyTracker.recordSessionEvent("session.error", {
+        connectionEpoch: epoch,
+        backendMonotonicMs: env?.ts_ms ?? null,
+        component: "backend_session",
+        stage: "error",
+        source: "ws_control",
+        turnId: env?.turn_id || null,
+        metadata: {
+          error_code: payload.code,
+          recoverable: payload.recoverable,
+          retryable: payload.retryable,
+        },
+      });
       if (payload.recoverable) {
         this._patchState({
           warningMessage: payload.message || payload.code || "Temporary streaming warning.",
+          ...this._latencyPatch(),
         });
       } else {
         this._patchState({
           errorMessage: payload.message || payload.code || "Streaming session error.",
           uiState: "error",
+          ...this._latencyPatch(),
         });
       }
       return;
     }
 
     if (type === "session.ended") {
+      this.latencyTracker.recordSessionEvent("session.ended", {
+        connectionEpoch: epoch,
+        backendMonotonicMs: env?.ts_ms ?? null,
+        component: "backend_session",
+        stage: "session",
+        source: "ws_control",
+        metadata: { reason: payload.reason },
+      });
       this._handleSessionEnded();
       return;
     }
@@ -806,14 +1071,24 @@ export class StreamingSessionController {
       type === "llm.response_end" ||
       type === "tts.audio_start" ||
       type === "tts.alignment" ||
-      type === "tts.audio_end"
+      type === "tts.audio_end" ||
+      type === "metrics.turn_waterfall"
     ) {
-      if (this._isStaleGen(genId)) return;
+      if (this._isStaleGen(genId)) {
+        this.latencyTracker.recordStaleIgnored();
+        return;
+      }
+    }
+
+    if (type === "metrics.turn_waterfall") {
+      this.latencyTracker.recordServerWaterfall(env, epoch);
+      return;
     }
 
     if (type === "turn.agent_result") {
       this.activeGenerationId = Math.max(this.activeGenerationId, genId);
       this.activeTurnId = env.turn_id ?? this.activeTurnId;
+      this.latencyTracker.recordResponseEvent("turn.agent_result", env, epoch);
       // Store result for single deriveOtpUiState() call on llm.response_end (M26-R2-L2).
       this.pendingAgentResultByGen.set(genId, payload);
       const category = classifyMessageCategory(payload);
@@ -834,12 +1109,14 @@ export class StreamingSessionController {
 
     if (type === "llm.response_start") {
       this.activeGenerationId = Math.max(this.activeGenerationId, genId);
+      this.latencyTracker.recordResponseEvent("llm.response_start", env, epoch);
       this.streamBuffersByGen.set(genId, "");
       this._upsertAssistantMessage(genId, { text: "" });
       return;
     }
 
     if (type === "llm.token") {
+      this.latencyTracker.recordResponseEvent("llm.first_token", env, epoch);
       const nextText = (this.streamBuffersByGen.get(genId) || "") + (payload.delta || "");
       this.streamBuffersByGen.set(genId, nextText);
       this._scheduleTokenFlush(genId);
@@ -853,6 +1130,10 @@ export class StreamingSessionController {
           : this.streamBuffersByGen.get(genId) || "";
       this.streamBuffersByGen.delete(genId);
       this.dirtyTokenGens.delete(genId);
+
+      this.latencyTracker.recordResponseEvent("llm.response_end", env, epoch, {
+        ttsStreamingEnabled: Boolean(this.state.capabilities?.tts_streaming),
+      });
 
       const pendingResult = this.pendingAgentResultByGen.get(genId) || {};
       this.pendingAgentResultByGen.delete(genId);
@@ -871,6 +1152,7 @@ export class StreamingSessionController {
         devMockOtp: shouldClearMock ? null : prev.devMockOtp,
         lastLatency:
           typeof payload.total_ms === "number" ? payload.total_ms : prev.lastLatency,
+        ...this._latencyPatch(),
       }));
 
       const noWorkletAudio =
@@ -890,11 +1172,13 @@ export class StreamingSessionController {
 
     if (type === "tts.audio_start") {
       this.ttsMetadataByGen.set(genId, payload);
+      this.latencyTracker.recordResponseEvent("tts.audio_start", env, epoch);
       return;
     }
 
     if (type === "tts.audio_end") {
       const isFallback = Boolean(payload.tts_fallback);
+      this.latencyTracker.recordResponseEvent("tts.audio_end", env, epoch);
       this._upsertAssistantMessage(genId, { fallback: isFallback });
 
       if (payload.finish_reason === "fallback") {
@@ -903,7 +1187,10 @@ export class StreamingSessionController {
         if (this.pendingSessionEndedClose && this.drainingForClose) {
           this._finishGoodbyeDrain();
         } else {
-          this._patchState({ uiState: this.state.isMicActive ? "listening" : "idle" });
+          this._patchState({
+            uiState: this.state.isMicActive ? "listening" : "idle",
+            ...this._latencyPatch(),
+          });
         }
         return;
       }
@@ -914,13 +1201,17 @@ export class StreamingSessionController {
           if (this.pendingSessionEndedClose && this.drainingForClose) {
             this._finishGoodbyeDrain();
           } else {
-            this._patchState({ uiState: this.state.isMicActive ? "listening" : "idle" });
+            this._patchState({
+              uiState: this.state.isMicActive ? "listening" : "idle",
+              ...this._latencyPatch(),
+            });
           }
           return;
         }
         // Fallback EOS only if binary FLAG_EOS has not already been forwarded.
         this.player.enqueueFallbackEos(genId);
       }
+      this._patchState(this._latencyPatch());
     }
   }
 
@@ -955,6 +1246,16 @@ export class StreamingSessionController {
 
   _handleWsClose({ code, drainingForClose, fatalErrorCode, fatalErrorMessage }) {
     if (this.disposed) return;
+    this.latencyTracker.recordSessionEvent("ws.close", {
+      connectionEpoch: this.wsClient.connectionEpoch,
+      component: "frontend_ws",
+      stage: "session",
+      source: "local_hook",
+      metadata: {
+        close_code: code,
+        error_code: fatalErrorCode || undefined,
+      },
+    });
     // M26-FA-M3: fatal client protocol closes reuse code 1000 for WHATWG; never report them as goodbye.
     if (fatalErrorCode) {
       this._cleanupOnFatalClose(
@@ -978,16 +1279,43 @@ export class StreamingSessionController {
 
   _handleFirstAudioPlayed(msg) {
     if (this.disposed || this._isStaleGen(msg.generationId)) return;
+    if (this.latencyTracker.playingOtpTurnKey && !this.player.isRestOtpPlaying) {
+      this.latencyTracker.closePlayingOtpStopped("preempted_by_ws");
+    }
+    this.latencyTracker.recordPlaybackEvent(
+      "playback.first_audio_played",
+      msg.generationId,
+      this.wsClient.connectionEpoch,
+      {
+        source: "audio_callback",
+        metadata: { played_ms: 0 },
+      }
+    );
     this.wsClient.sendPlaybackAck("first_audio_played", msg.generationId, 0);
-    this._patchState({ uiState: "speaking" });
+    this._patchState({ uiState: "speaking", ...this._latencyPatch() });
   }
 
   _handlePlaybackFlushed(msg) {
     if (this.disposed) return;
     const sr = this.player.audioContext?.sampleRate || 48000;
     const playedMs = Math.round(((msg.renderedSamples || 0) / sr) * 1000);
+    const flushReason = this._flushReasonByGen.get(msg.cancelledGenerationId);
+    this._flushReasonByGen.delete(msg.cancelledGenerationId);
     if (msg.cancelledGenerationId > 0) {
       this.wsClient.sendPlaybackAck("playback_stopped", msg.cancelledGenerationId, playedMs);
+      this.latencyTracker.recordPlaybackEvent(
+        "playback.stopped",
+        msg.cancelledGenerationId,
+        this.wsClient.connectionEpoch,
+        {
+          source: "audio_callback",
+          metadata: {
+            played_ms: playedMs,
+            ramp_completed: Boolean(msg.rampCompleted),
+            reason: flushReason,
+          },
+        }
+      );
     }
     // M26-FA-M4: do not clobber newer processing or active audio UI state from a delayed flushed callback.
     if (
@@ -998,7 +1326,10 @@ export class StreamingSessionController {
     ) {
       return;
     }
-    this._patchState({ uiState: this.state.isMicActive ? "listening" : "idle" });
+    this._patchState({
+      uiState: this.state.isMicActive ? "listening" : "idle",
+      ...this._latencyPatch(),
+    });
   }
 
   _handlePlaybackDrained(msg) {
@@ -1009,13 +1340,25 @@ export class StreamingSessionController {
     if (msg.generationId === this.activeGenerationId) {
       this.activeGenerationId = 0;
     }
+    this.latencyTracker.recordPlaybackEvent(
+      "playback.ended",
+      msg.generationId,
+      this.wsClient.connectionEpoch,
+      {
+        source: "audio_callback",
+        metadata: { played_ms: playedMs },
+      }
+    );
     if (!this.drainingForClose && this.wsClient.isOpen) {
       this.wsClient.sendPlaybackAck("playback_ended", msg.generationId, playedMs);
     }
     if (this.pendingSessionEndedClose && this.drainingForClose) {
       this._finishGoodbyeDrain();
     } else {
-      this._patchState({ uiState: this.state.isMicActive ? "listening" : "idle" });
+      this._patchState({
+        uiState: this.state.isMicActive ? "listening" : "idle",
+        ...this._latencyPatch(),
+      });
     }
   }
 
@@ -1027,34 +1370,65 @@ export class StreamingSessionController {
     if (msg.generationId === this.activeGenerationId) {
       this.activeGenerationId = 0;
     }
+    this.latencyTracker.recordPlaybackEvent(
+      "playback.eos_noop",
+      msg.generationId,
+      this.wsClient.connectionEpoch,
+      { source: "audio_callback" }
+    );
     if (this.pendingSessionEndedClose && this.drainingForClose) {
       this._finishGoodbyeDrain();
     } else {
-      this._patchState({ uiState: this.state.isMicActive ? "listening" : "idle" });
+      this._patchState({
+        uiState: this.state.isMicActive ? "listening" : "idle",
+        ...this._latencyPatch(),
+      });
     }
   }
 
   _handleMp3Finished(info) {
     if (this.disposed) return;
     if (info?.isRestOtp) {
+      this.latencyTracker.recordOtpMp3Finished(info, this.player.isRestOtpPlaying);
       if (this.pendingSessionEndedClose && this.drainingForClose) {
         this._finishGoodbyeDrain();
       } else {
-        this._patchState({ uiState: this.state.isMicActive ? "listening" : "idle" });
+        this._patchState({
+          uiState: this.state.isMicActive ? "listening" : "idle",
+          ...this._latencyPatch(),
+        });
       }
       return;
+    }
+    if (!info?.played && this.latencyTracker.playingOtpTurnKey && !this.player.isRestOtpPlaying) {
+      this.latencyTracker.closePlayingOtpStopped("preempted_by_ws");
     }
     this.hasActiveAudioForGen.delete(info.generationId);
     if (info.generationId === this.activeGenerationId) {
       this.activeGenerationId = 0;
     }
+    this.latencyTracker.recordPlaybackEvent(
+      "playback.mp3_finished",
+      info.generationId,
+      this.wsClient.connectionEpoch,
+      {
+        source: "audio_callback",
+        metadata: {
+          duration_ms: info.durationMs || 0,
+          reason: info.played === false && !info.reason ? "start_failed" : info.reason,
+        },
+      }
+    );
     if (info.played && !this.drainingForClose && this.wsClient.isOpen) {
       this.wsClient.sendPlaybackAck("playback_ended", info.generationId, info.durationMs || 0);
     }
     if (this.pendingSessionEndedClose && this.drainingForClose) {
       this._finishGoodbyeDrain();
     } else {
-      this._patchState({ uiState: this.state.isMicActive ? "listening" : "idle" });
+      this._patchState({
+        uiState: this.state.isMicActive ? "listening" : "idle",
+        ...this._latencyPatch(),
+      });
     }
   }
 
@@ -1064,18 +1438,22 @@ export class StreamingSessionController {
 
   _handleCaptureFrame(samplesBuffer) {
     if (this.disposed || !this.wsClient.isOpen || this.drainingForClose) return;
+    this.latencyTracker.incrementUplinkFrame();
     this.wsClient.sendAudioChunk(samplesBuffer);
   }
 
   _handleCaptureEnded() {
+    this.latencyTracker.recordCaptureEvent("capture.ended");
     this._patchState({
       isMicActive: false,
       warningMessage: "Microphone disconnected. Please reconnect and tap the mic again.",
+      ...this._latencyPatch(),
     });
   }
 
   _handleAudioError(err) {
     const code = err?.code || "";
+    this.latencyTracker.recordAudioError(code || "audio_error");
     if (
       code === "mp3_decode_failed" ||
       code === "processor_error" ||
@@ -1083,29 +1461,48 @@ export class StreamingSessionController {
       code === "capture_worklet_load_failed" ||
       code === "capture_processor_error"
     ) {
-      this._patchState({ warningMessage: err.message });
+      this._patchState({ warningMessage: err.message, ...this._latencyPatch() });
       return;
     }
     this._patchState({
       errorMessage: err?.message || "Audio error occurred.",
       uiState: "error",
+      ...this._latencyPatch(),
     });
   }
 
   _handleTruncation(info) {
     if (!info?.generationId) return;
+    this.latencyTracker.recordTruncation(
+      info.generationId,
+      info.kind,
+      this.wsClient.connectionEpoch
+    );
     this._upsertAssistantMessage(info.generationId, {
       warning: "Audio response was truncated due to buffer limits.",
     });
   }
 
   _handleProtocolError(err) {
+    this.latencyTracker.recordSessionEvent("ws.protocol_error", {
+      connectionEpoch: this.wsClient.connectionEpoch,
+      component: "frontend_ws",
+      stage: "ws_protocol",
+      source: "local_hook",
+      metadata: { error_code: err?.code || "invalid_frame" },
+    });
     this._patchState({
       warningMessage: `Protocol warning: ${err?.code || "invalid_frame"}`,
+      ...this._latencyPatch(),
     });
   }
 
+  getLatencyReport() {
+    return this.latencyTracker.getReport();
+  }
+
   getDiagnostics() {
+    const snap = this.latencyTracker.getSnapshot();
     return {
       ...this.player.getDiagnostics(),
       rttMs: this.wsClient.rttMs,
@@ -1113,6 +1510,19 @@ export class StreamingSessionController {
       invalidBinaryCount: this.wsClient.invalidBinaryCount,
       invalidJsonCount: this.wsClient.invalidJsonCount,
       drainingForClose: this.drainingForClose,
+      latency: {
+        turnCount: snap.turns.length,
+        latestTurnKey: snap.latestTurn?.turnKey || null,
+        latestOutcome: snap.latestTurn?.outcome || null,
+        latestTtfaMs: snap.latestTurn?.milestones?.clientPerceivedTtfaMs?.valueMs ?? null,
+        latestSttFinalMs:
+          snap.latestTurn?.stages?.find((s) => s.id === "stt_final")?.durationMs ?? null,
+        latestLlmTtftMs: snap.latestTurn?.milestones?.firstTokenMs?.valueMs ?? null,
+        latestTtsTtfbMs:
+          snap.latestTurn?.stages?.find((s) => s.id === "tts_ttfb")?.durationMs ?? null,
+        staleEventsIgnored: snap.counters.staleEventsIgnored,
+        evictedTurns: snap.counters.evictedTurns,
+      },
     };
   }
 
@@ -1125,7 +1535,9 @@ export class StreamingSessionController {
     // sendSessionEnd: false is intentional so React 18 StrictMode unmount/remount does not terminate Redis session; endCall() sends session.end explicitly.
     this.wsClient.close({ sendSessionEnd: false, suppressCallback: true });
     this.player.dispose();
+    this._flushReasonByGen.clear();
     this._clearPerEpochMaps();
+    this.latencyTracker.dispose();
     this.listeners.clear();
   }
 }

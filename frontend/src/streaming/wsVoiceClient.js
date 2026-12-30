@@ -20,6 +20,13 @@ import {
 const RECONNECT_DELAYS_MS = [500, 1000, 2000];
 const HEARTBEAT_INTERVAL_MS = 15000;
 const WS_OPEN = 1;
+const UINT32_MOD = 0x100000000;
+const UINT32_HALF = 0x80000000;
+const MAX_HEARTBEAT_RTT_MS = 60000;
+
+function signedMod32Delta(delta) {
+  return ((((delta + UINT32_HALF) % UINT32_MOD) + UINT32_MOD) % UINT32_MOD) - UINT32_HALF;
+}
 
 export class WsVoiceClient {
   constructor(options = {}) {
@@ -49,6 +56,11 @@ export class WsVoiceClient {
     this.onStateChange = options.onStateChange ?? (() => {});
     this.onClose = options.onClose ?? (() => {});
     this.onProtocolError = options.onProtocolError ?? (() => {});
+    this.onHeartbeatPong = options.onHeartbeatPong ?? (() => {});
+    this.onSocketOpen = options.onSocketOpen ?? (() => {});
+    this.onSessionStartSent = options.onSessionStartSent ?? (() => {});
+    this.onReconnectScheduled = options.onReconnectScheduled ?? (() => {});
+    this.onTransientClose = options.onTransientClose ?? (() => {});
 
     this.sessionId = null;
     this.ws = null;
@@ -71,6 +83,10 @@ export class WsVoiceClient {
 
     this.rttMs = null;
     this.serverOffsetMs = null;
+    this.heartbeatEpoch = null;
+    this.lastPongAtMs = null;
+    this.anchorFeMs = null;
+    this.anchorServerTsMs = null;
     this.invalidBinaryCount = 0;
     this.invalidJsonCount = 0;
   }
@@ -106,6 +122,15 @@ export class WsVoiceClient {
     this._openSocket({ isReconnect: false });
   }
 
+  _clearHeartbeatCalibration(epoch = this.connectionEpoch) {
+    this.rttMs = null;
+    this.serverOffsetMs = null;
+    this.heartbeatEpoch = epoch;
+    this.lastPongAtMs = null;
+    this.anchorFeMs = null;
+    this.anchorServerTsMs = null;
+  }
+
   _clearTimers() {
     if (this.heartbeatTimer !== null) {
       this.clearIntervalFn(this.heartbeatTimer);
@@ -129,6 +154,7 @@ export class WsVoiceClient {
     this._clearTimers();
     this.connectionEpoch += 1;
     const epoch = this.connectionEpoch;
+    this._clearHeartbeatCalibration(epoch);
     this.connectPerfMs = this.nowFn();
     this.uplinkAudioSeq = 1;
     this.uplinkJsonSeq = 1;
@@ -169,8 +195,9 @@ export class WsVoiceClient {
       this.didOpenOnce = true;
       // M26-FA-L6: do NOT reset reconnectAttempts here; wait until session.ready proves stability.
       this.connectPerfMs = this.nowFn();
+      this.onSocketOpen({ epoch });
       this.onStateChange("open", epoch);
-      this._sendSessionStart();
+      this._sendSessionStart(epoch);
       this.heartbeatTimer = this.setIntervalFn(() => {
         if (this.ws === ws && this.isOpen) {
           this.sendControlEvent("ping", { client_ts_ms: this.relativeTsMs() });
@@ -192,6 +219,7 @@ export class WsVoiceClient {
       if (this.ws !== ws || this.connectionEpoch !== epoch) return;
       this._clearTimers();
       this._detachSocket(ws);
+      this._clearHeartbeatCalibration(epoch);
       this.ws = null;
 
       const code = typeof event?.code === "number" ? event.code : 1006;
@@ -207,6 +235,8 @@ export class WsVoiceClient {
       if (canReconnect && this.reconnectAttempts < maxAttempts) {
         const delayMs = this.reconnectDelaysMs[this.reconnectAttempts] ?? 2000;
         this.reconnectAttempts += 1;
+        this.onTransientClose({ epoch, code });
+        this.onReconnectScheduled({ epoch, attempt: this.reconnectAttempts, delayMs, code });
         this.onStateChange("reconnecting", epoch);
         this.reconnectTimer = this.setTimeoutFn(() => {
           this.reconnectTimer = null;
@@ -229,7 +259,7 @@ export class WsVoiceClient {
     };
   }
 
-  _sendSessionStart() {
+  _sendSessionStart(epoch = this.connectionEpoch) {
     const payload = {
       client_version: this.clientVersion,
       response_mode: this.responseMode,
@@ -247,7 +277,9 @@ export class WsVoiceClient {
         payload[key] = value.trim();
       }
     }
-    this.sendControlEvent("session.start", payload);
+    if (this.sendControlEvent("session.start", payload)) {
+      this.onSessionStartSent({ epoch });
+    }
   }
 
   _handleMessage(data, epoch) {
@@ -278,13 +310,45 @@ export class WsVoiceClient {
       if (envelope.type === "pong") {
         const sentTs = envelope.payload?.client_ts_ms;
         const serverTs = envelope.payload?.server_ts_ms;
-        if (typeof sentTs === "number" && Number.isFinite(sentTs)) {
-          const rtt = Math.max(0, this.relativeTsMs() - sentTs);
-          this.rttMs = rtt;
-          if (typeof serverTs === "number" && Number.isFinite(serverTs)) {
-            this.serverOffsetMs = serverTs - (sentTs + rtt / 2);
-          }
+        const validSent =
+          typeof sentTs === "number" && Number.isInteger(sentTs) && sentTs >= 0 && sentTs < UINT32_MOD;
+        const validServer =
+          typeof serverTs === "number" &&
+          Number.isInteger(serverTs) &&
+          serverTs >= 0 &&
+          serverTs < UINT32_MOD;
+
+        if (!validSent || !validServer) {
+          this._clearHeartbeatCalibration(epoch);
+          return;
         }
+
+        const receivedAtMs = this.nowFn();
+        const elapsed = Math.floor(receivedAtMs - this.connectPerfMs);
+        const nowRelTs = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed % UINT32_MOD : 0;
+        let rawRtt = nowRelTs - sentTs;
+        if (rawRtt < -UINT32_HALF) rawRtt += UINT32_MOD;
+        if (rawRtt < 0 || rawRtt > MAX_HEARTBEAT_RTT_MS) {
+          this._clearHeartbeatCalibration(epoch);
+          return;
+        }
+
+        const anchorFeMs = receivedAtMs - rawRtt / 2;
+        const serverOffsetMs = signedMod32Delta(serverTs - (sentTs + rawRtt / 2));
+        this.rttMs = rawRtt;
+        this.serverOffsetMs = serverOffsetMs;
+        this.heartbeatEpoch = epoch;
+        this.lastPongAtMs = receivedAtMs;
+        this.anchorFeMs = anchorFeMs;
+        this.anchorServerTsMs = serverTs;
+        this.onHeartbeatPong({
+          epoch,
+          rttMs: rawRtt,
+          serverOffsetMs,
+          anchorFeMs,
+          anchorServerTsMs: serverTs,
+          receivedAtMs,
+        });
         return;
       }
 
@@ -413,6 +477,7 @@ export class WsVoiceClient {
   detachForGoodbyeDrain() {
     this.drainingForClose = true;
     this._clearTimers();
+    this._clearHeartbeatCalibration();
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -430,6 +495,7 @@ export class WsVoiceClient {
     this.fatalProtocolErrorCode = null;
     this.fatalProtocolErrorMessage = "";
     this._clearTimers();
+    this._clearHeartbeatCalibration();
     const ws = this.ws;
     if (ws && sendSessionEnd && ws.readyState === WS_OPEN) {
       try {

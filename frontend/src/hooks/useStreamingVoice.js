@@ -104,6 +104,7 @@ export function useStreamingVoice() {
   const resendOtp = useCallback(() => controllerRef.current?.resendOtp(), []);
   const clearError = useCallback(() => controllerRef.current?.clearError(), []);
   const getDiagnostics = useCallback(() => controllerRef.current?.getDiagnostics() ?? null, []);
+  const getLatencyReport = useCallback(() => controllerRef.current?.getLatencyReport() ?? null, []);
 
   return {
     ...state,
@@ -118,5 +119,6 @@ export function useStreamingVoice() {
     resendOtp,
     clearError,
     getDiagnostics,
+    getLatencyReport,
   };
 }
