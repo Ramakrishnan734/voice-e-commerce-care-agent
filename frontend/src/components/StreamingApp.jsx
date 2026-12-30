@@ -1,6 +1,7 @@
 import CallControls from "./CallControls.jsx";
 import ConversationTranscript from "./ConversationTranscript.jsx";
 import Header from "./Header.jsx";
+import LatencyWaterfallPanel from "./LatencyWaterfallPanel.jsx";
 import OtpVerificationCard from "./OtpVerificationCard.jsx";
 import SupportContextStrip from "./SupportContextStrip.jsx";
 import VoiceOrb from "./VoiceOrb.jsx";
@@ -22,6 +23,7 @@ export default function StreamingApp() {
     errorMessage,
     warningMessage,
     lastLatency,
+    latencySnapshot,
     audioLevel,
     startCall,
     endCall,
@@ -95,6 +97,8 @@ export default function StreamingApp() {
           lastLatencyMs={lastLatency}
           interimTranscript={interimTranscript}
         />
+
+        <LatencyWaterfallPanel snapshot={latencySnapshot} />
       </main>
     </div>
   );

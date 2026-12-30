@@ -1078,3 +1078,313 @@ button:focus-visible {
     min-height: 240px;
   }
 }
+
+/* M27 Collapsible Latency Waterfall Diagnostics Panel */
+.vc-wf-panel {
+  grid-column: 1 / -1;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+}
+
+.vc-wf-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-align: left;
+}
+
+.vc-wf-toggle:hover {
+  background: var(--bg-subtle);
+}
+
+.vc-wf-title {
+  white-space: nowrap;
+}
+
+.vc-wf-summary-pill {
+  flex: 1;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.vc-wf-chevron {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.vc-wf-body {
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.vc-wf-session-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.vc-wf-empty,
+.vc-wf-note {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.vc-wf-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.vc-wf-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.vc-wf-select,
+.vc-wf-raw-btn {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  padding: 5px 10px;
+}
+
+.vc-wf-raw-btn {
+  cursor: pointer;
+}
+
+.vc-wf-raw-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.vc-wf-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.vc-wf-metric-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vc-wf-metric-label {
+  font-size: 0.68rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.vc-wf-metric-value {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.vc-wf-metric-sub {
+  font-size: 0.68rem;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vc-wf-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vc-wf-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.vc-wf-domain-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.68rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.vc-wf-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vc-wf-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.1fr) minmax(120px, 1.6fr) auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.74rem;
+}
+
+.vc-wf-row-label {
+  display: flex;
+  flex-direction: column;
+  color: var(--text-primary);
+}
+
+.vc-wf-overlap {
+  font-size: 0.66rem;
+  color: var(--text-muted);
+}
+
+.vc-wf-track {
+  position: relative;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.vc-wf-bar {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+.vc-wf-bar-input {
+  background: var(--warning);
+}
+
+.vc-wf-bar-backend {
+  background: var(--accent);
+}
+
+.vc-wf-bar-response {
+  background: var(--success);
+}
+
+.vc-wf-bar-playback {
+  background: var(--accent-hover);
+}
+
+.vc-wf-bar-interrupt {
+  background: var(--error);
+}
+
+.vc-wf-scalar-dot {
+  display: inline-block;
+  padding: 0 8px;
+  font-size: 0.64rem;
+  line-height: 12px;
+  color: var(--text-muted);
+}
+
+.vc-wf-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-end;
+  min-width: 112px;
+}
+
+.vc-wf-ms {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  color: var(--text-primary);
+}
+
+.vc-wf-status {
+  font-size: 0.64rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.vc-wf-status-measured {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.vc-wf-status-estimated,
+.vc-wf-status-derived {
+  background: var(--warning-soft);
+  color: #92400e;
+}
+
+.vc-wf-status-invalid {
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.vc-wf-warnings {
+  font-size: 0.74rem;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  color: #92400e;
+}
+
+.vc-wf-raw {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-x: auto;
+}
+
+@media (max-width: 1023px) {
+  .vc-wf-metrics-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 639px) {
+  .vc-wf-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .vc-wf-row {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+}
