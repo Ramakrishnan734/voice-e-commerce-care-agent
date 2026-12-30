@@ -20,6 +20,15 @@ from app.services.streaming.lifecycle import (
 )
 from app.services.streaming.llm.base import StreamingLLMProvider
 from app.services.streaming.llm.events import StreamingLLMError
+from app.services.streaming.llm.router import LLMConfigurationError, LLMProviderRouter
+from app.services.streaming.providers.errors import (
+    ProviderCircuitOpenError,
+    normalize_provider_error,
+)
+from app.services.streaming.providers.resilience import (
+    CircuitPermit,
+    ProviderCircuitRegistry,
+)
 from app.services.streaming.llm.grounding import (
     GroundedStreamRequest,
     GroundingContextBuilder,
@@ -38,8 +47,10 @@ from app.services.streaming.tts.clause_buffer import SentenceClauseBuffer
 from app.services.streaming.tts.events import (
     TTSAlignmentEvent,
     TTSAudioChunkEvent,
+    TTSCapabilityError,
     TTSErrorEvent,
     TTSSessionEndEvent,
+    TTSVoiceValidationError,
 )
 from app.services.streaming.tts.router import TTSRouteDecision
 
@@ -149,32 +160,50 @@ class StreamingResponseCoordinator:
         *,
         orchestrator: OrchestratorGraph,
         llm_provider: Optional[StreamingLLMProvider] = None,
+        llm_router: Optional[LLMProviderRouter] = None,
+        circuit_registry: Optional[ProviderCircuitRegistry] = None,
         settings: Settings,
         policy_evaluator: Optional[GroundingPolicyEvaluator] = None,
         context_builder: Optional[GroundingContextBuilder] = None,
     ) -> None:
         self._orchestrator = orchestrator
         self._llm_provider = llm_provider
+        self._llm_router = llm_router
+        self._circuit_registry = circuit_registry
         self._settings = settings
         self._policy_evaluator = policy_evaluator or GroundingPolicyEvaluator()
         self._context_builder = context_builder or GroundingContextBuilder(
             max_context_chars=settings.llm_stream_max_context_chars
         )
 
+    def _default_llm_provider_obj(self) -> Optional[StreamingLLMProvider]:
+        if self._llm_router is not None:
+            return self._llm_router.get_default_provider_obj()
+        return self._llm_provider
+
     @property
     def is_llm_streaming_ready(self) -> bool:
+        provider = self._default_llm_provider_obj()
         return bool(
             self._settings.streaming_llm_enabled
-            and self._llm_provider is not None
-            and self._llm_provider.is_configured
+            and provider is not None
+            and provider.is_configured
         )
 
     @property
     def model_name(self) -> Optional[str]:
+        provider = self._default_llm_provider_obj()
+        return provider.model_name if provider is not None and self.is_llm_streaming_ready else None
+
+    @property
+    def default_llm_provider_name(self) -> str:
+        if not self.is_llm_streaming_ready:
+            return "none"
+        provider = self._default_llm_provider_obj()
         return (
-            self._llm_provider.model_name
-            if self._llm_provider is not None and self.is_llm_streaming_ready
-            else None
+            str(getattr(provider, "provider_name", None) or "unknown")
+            if provider is not None
+            else "none"
         )
 
     async def patch_interrupted_history(
@@ -380,25 +409,103 @@ class StreamingResponseCoordinator:
             parent_token.detach_child(tts_token)
             return
 
+        tts_permit: Optional[CircuitPermit] = None
+        if self._circuit_registry is not None:
+            try:
+                tts_permit = self._circuit_registry.acquire_permit("tts", route.provider_name)
+            except ProviderCircuitOpenError:
+                state.tts_fallback_reason = "tts_circuit_open"
+                tts_stopped_event.set()
+                parent_token.detach_child(tts_token)
+                if emit_end_event:
+                    self._emit_tts_audio_end(
+                        session=session,
+                        route=route,
+                        parent_token=parent_token,
+                        state=state,
+                        turn_id=turn_id,
+                        response_id=response_id,
+                        started_at=started_at,
+                    )
+                return
+            async def _release_tts_permit(p: CircuitPermit = tts_permit) -> None:
+                p.release()
+
+            tts_token.register_cleanup(_release_tts_permit)
+
         tts_started = time.perf_counter()
-        cfg = TTSSessionConfig(
-            session_id=session.session_id,
-            turn_id=turn_id,
-            response_id=response_id,
-            generation_id=parent_token.generation_id,
-            voice_id=route.voice_id,
-            language=(language or "en").strip() or "en",
-            codec=route.codec,
-            sample_rate=route.sample_rate,
-            emit_alignment=route.emit_alignment,
-        )
-        tts_session = route.provider.create_session(cfg, cancel_token=tts_token)
-        framer = PCM16AudioFramer(
-            codec=route.codec,
-            sample_rate=route.sample_rate,
-            chunk_ms=self._settings.tts_downlink_chunk_ms,
-            max_payload_bytes=session.max_binary_payload_bytes,
-        )
+        try:
+            cfg = TTSSessionConfig(
+                session_id=session.session_id,
+                turn_id=turn_id,
+                response_id=response_id,
+                generation_id=parent_token.generation_id,
+                voice_id=route.voice_id,
+                language=(language or "en").strip() or "en",
+                codec=route.codec,
+                sample_rate=route.sample_rate,
+                emit_alignment=route.emit_alignment,
+            )
+            tts_session = route.provider.create_session(cfg, cancel_token=tts_token)
+            framer = PCM16AudioFramer(
+                codec=route.codec,
+                sample_rate=route.sample_rate,
+                chunk_ms=self._settings.tts_downlink_chunk_ms,
+                max_payload_bytes=session.max_binary_payload_bytes,
+            )
+        except asyncio.CancelledError:
+            if tts_permit is not None:
+                tts_permit.release()
+            tts_stopped_event.set()
+            parent_token.detach_child(tts_token)
+            raise
+        except (TTSCapabilityError, TTSVoiceValidationError) as exc:
+            if tts_permit is not None:
+                tts_permit.release()
+            state.tts_fallback_reason = exc.code
+            tts_stopped_event.set()
+            parent_token.detach_child(tts_token)
+            if emit_end_event:
+                self._emit_tts_audio_end(
+                    session=session,
+                    route=route,
+                    parent_token=parent_token,
+                    state=state,
+                    turn_id=turn_id,
+                    response_id=response_id,
+                    started_at=started_at,
+                )
+            return
+        except Exception as exc:
+            if (
+                tts_permit is not None
+                and not parent_token.is_cancelled
+                and not tts_token.is_cancelled
+            ):
+                tts_permit.record_failure(
+                    normalize_provider_error(
+                        exc,
+                        layer="tts",
+                        provider=route.provider_name,
+                        partial_output_emitted=False,
+                    )
+                )
+            if tts_permit is not None:
+                tts_permit.release()
+            state.tts_fallback_reason = "tts_upstream_error"
+            tts_stopped_event.set()
+            parent_token.detach_child(tts_token)
+            if emit_end_event:
+                self._emit_tts_audio_end(
+                    session=session,
+                    route=route,
+                    parent_token=parent_token,
+                    state=state,
+                    turn_id=turn_id,
+                    response_id=response_id,
+                    started_at=started_at,
+                )
+            return
         session.set_tts_session_active(True, owner=tts_token)
         sender_task: Optional[asyncio.Task[None]] = None
 
@@ -500,6 +607,20 @@ class StreamingResponseCoordinator:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if (
+                    tts_permit is not None
+                    and state.tts_fallback_reason is None
+                    and not parent_token.is_cancelled
+                    and not tts_token.is_cancelled
+                ):
+                    tts_permit.record_failure(
+                        normalize_provider_error(
+                            exc,
+                            layer="tts",
+                            provider=route.provider_name,
+                            partial_output_emitted=state.chunks_sent > 0,
+                        )
+                    )
                 if state.tts_fallback_reason is None and not parent_token.is_cancelled:
                     state.tts_fallback_reason = "tts_upstream_error"
                 logger.warning(
@@ -545,6 +666,19 @@ class StreamingResponseCoordinator:
                         break
                     if isinstance(ev, TTSErrorEvent):
                         state.tts_fallback_reason = ev.code
+                        if (
+                            tts_permit is not None
+                            and not parent_token.is_cancelled
+                            and not tts_token.is_cancelled
+                        ):
+                            tts_permit.record_failure(
+                                normalize_provider_error(
+                                    ev,
+                                    layer="tts",
+                                    provider=route.provider_name,
+                                    partial_output_emitted=state.chunks_sent > 0,
+                                )
+                            )
                         tts_token.cancel(ev.code)
                         break
                     if isinstance(ev, TTSAudioChunkEvent):
@@ -568,6 +702,13 @@ class StreamingResponseCoordinator:
                         for framed in framer.flush_final():
                             if not await _emit_framed(framed):
                                 break
+                        if (
+                            tts_permit is not None
+                            and state.tts_fallback_reason is None
+                            and state.chunks_sent > 0
+                            and self._is_active(session, tts_token)
+                        ):
+                            tts_permit.record_success()
                         break
             finally:
                 await ev_iter.aclose()
@@ -607,6 +748,15 @@ class StreamingResponseCoordinator:
         except asyncio.TimeoutError:
             if state.tts_fallback_reason is None and not parent_token.is_cancelled:
                 state.tts_fallback_reason = "tts_stream_timeout"
+                if tts_permit is not None and not tts_token.is_cancelled:
+                    tts_permit.record_failure(
+                        normalize_provider_error(
+                            asyncio.TimeoutError("tts_stream_timeout"),
+                            layer="tts",
+                            provider=route.provider_name,
+                            partial_output_emitted=state.chunks_sent > 0,
+                        )
+                    )
             tts_token.cancel("tts_stream_timeout")
         except asyncio.CancelledError:
             if not parent_token.is_cancelled and not tts_token.is_cancelled and state.tts_fallback_reason is None:
@@ -614,6 +764,15 @@ class StreamingResponseCoordinator:
         except Exception as exc:
             if state.tts_fallback_reason is None and not parent_token.is_cancelled:
                 state.tts_fallback_reason = "tts_upstream_error"
+                if tts_permit is not None and not tts_token.is_cancelled:
+                    tts_permit.record_failure(
+                        normalize_provider_error(
+                            exc,
+                            layer="tts",
+                            provider=route.provider_name,
+                            partial_output_emitted=state.chunks_sent > 0,
+                        )
+                    )
             logger.warning(
                 "Streaming TTS consumer failed; falling back to text",
                 extra={
@@ -627,6 +786,8 @@ class StreamingResponseCoordinator:
             )
             tts_token.cancel("tts_upstream_error")
         finally:
+            if tts_permit is not None:
+                tts_permit.release()
             tts_stopped_event.set()
             if tts_token.is_cancelled or parent_token.is_cancelled:
                 logger.info(
@@ -911,7 +1072,49 @@ class StreamingResponseCoordinator:
         result = outcome.result
         session.mark_turn_counted(handoff.turn_id)
 
-        provider_configured = self._llm_provider is not None and self._llm_provider.is_configured
+        active_llm_provider: Optional[StreamingLLMProvider] = self._llm_provider
+        active_llm_provider_name: str = (
+            str(getattr(self._llm_provider, "provider_name", None) or "unknown")
+            if self._llm_provider is not None
+            else "none"
+        )
+        route_fallback_reason: Optional[str] = None
+        if self._llm_router is not None:
+            active_llm_route = getattr(session, "active_llm_route", None)
+            if active_llm_route is not None:
+                active_llm_provider = active_llm_route.provider
+                active_llm_provider_name = active_llm_route.provider_name
+                if self._circuit_registry is not None:
+                    try:
+                        self._circuit_registry.check_not_open("llm", active_llm_provider_name)
+                    except ProviderCircuitOpenError:
+                        active_llm_provider = None
+                        route_fallback_reason = "circuit_open"
+            else:
+                try:
+                    resolved_llm = self._llm_router.resolve()
+                    active_llm_provider = resolved_llm.provider
+                    active_llm_provider_name = resolved_llm.provider_name
+                except ProviderCircuitOpenError:
+                    active_llm_provider = None
+                    route_fallback_reason = "circuit_open"
+                except LLMConfigurationError:
+                    active_llm_provider = None
+                    route_fallback_reason = "llm_not_configured"
+        elif (
+            self._circuit_registry is not None
+            and active_llm_provider is not None
+            and active_llm_provider.is_configured
+        ):
+            try:
+                self._circuit_registry.check_not_open("llm", active_llm_provider_name)
+            except ProviderCircuitOpenError:
+                active_llm_provider = None
+                route_fallback_reason = "circuit_open"
+
+        provider_configured = (
+            active_llm_provider is not None and active_llm_provider.is_configured
+        )
         decision = self._policy_evaluator.evaluate(
             session.response_mode,  # type: ignore[arg-type]
             outcome,
@@ -924,6 +1127,22 @@ class StreamingResponseCoordinator:
         fallback_reason: Optional[str] = None
         grounded_req: Optional[GroundedStreamRequest] = None
 
+        if (
+            route_fallback_reason is not None
+            and session.response_mode == "llm_stream"
+            and self._settings.streaming_llm_enabled
+        ):
+            tier_check = self._policy_evaluator.evaluate(
+                session.response_mode,  # type: ignore[arg-type]
+                outcome,
+                streaming_llm_enabled=self._settings.streaming_llm_enabled,
+                provider_configured=True,
+            )
+            if tier_check.tier == "tier2_grounded_stream":
+                effective_mode = "deterministic"
+                fallback_used = True
+                fallback_reason = route_fallback_reason
+
         if effective_mode == "llm_stream":
             # GroundingContextBuilder ONLY receives sanitized wire transcript, never raw_text.
             grounded_req = self._context_builder.build(
@@ -935,6 +1154,25 @@ class StreamingResponseCoordinator:
                 effective_mode = "deterministic"
                 fallback_used = True
                 fallback_reason = "grounding_validation_failed"
+
+        llm_permit: Optional[CircuitPermit] = None
+        if (
+            effective_mode == "llm_stream"
+            and grounded_req is not None
+            and active_llm_provider is not None
+            and self._circuit_registry is not None
+        ):
+            try:
+                llm_permit = self._circuit_registry.acquire_permit("llm", active_llm_provider_name)
+            except ProviderCircuitOpenError:
+                effective_mode = "deterministic"
+                fallback_used = True
+                fallback_reason = "circuit_open"
+            else:
+                async def _release_llm_permit(p: CircuitPermit = llm_permit) -> None:
+                    p.release()
+
+                token.register_cleanup(_release_llm_permit)
 
         agent_payload: dict[str, Any] = {
             "intent": result.intent,
@@ -958,10 +1196,13 @@ class StreamingResponseCoordinator:
             cancel_token=token,
         )
 
-        if effective_mode == "deterministic" or grounded_req is None or self._llm_provider is None:
+        if effective_mode == "deterministic" or grounded_req is None or active_llm_provider is None:
+            if llm_permit is not None:
+                llm_permit.release()
+                llm_permit = None
             start_ok = session.send_control_event(
                 "llm.response_start",
-                {"mode": "deterministic", "model": None},
+                {"mode": "deterministic", "model": None, "provider": "deterministic"},
                 turn_id=handoff.turn_id,
                 response_id=response_id,
                 generation_id=token.generation_id,
@@ -971,6 +1212,7 @@ class StreamingResponseCoordinator:
             if start_ok:
                 end_payload: dict[str, Any] = {
                     "full_text": result.response_text,
+                    "provider": "deterministic",
                     "ttft_ms": None,
                     "total_ms": round((time.perf_counter() - started) * 1000.0, 2),
                     "grounded": True,
@@ -1038,7 +1280,11 @@ class StreamingResponseCoordinator:
         stream_started = time.perf_counter()
         start_ok = session.send_control_event(
             "llm.response_start",
-            {"mode": "llm_stream", "model": self._llm_provider.model_name},
+            {
+                "mode": "llm_stream",
+                "model": active_llm_provider.model_name,
+                "provider": active_llm_provider_name,
+            },
             turn_id=handoff.turn_id,
             response_id=response_id,
             generation_id=token.generation_id,
@@ -1046,6 +1292,9 @@ class StreamingResponseCoordinator:
             cancel_token=token,
         )
         if not start_ok:
+            if llm_permit is not None:
+                llm_permit.release()
+                llm_permit = None
             return
 
         sanitizer = StreamOutputSanitizer(
@@ -1068,34 +1317,41 @@ class StreamingResponseCoordinator:
         max_delay_s = self._settings.tts_buffer_max_delay_ms / 1000.0
 
         if tts_enabled and tts_route is not None:
-            clause_buffer = self._make_clause_buffer()
-            clause_queue = asyncio.Queue(maxsize=_CLAUSE_QUEUE_MAXSIZE)
-            tts_stopped_event = asyncio.Event()
-            tts_state = _TTSTurnState(tts_token=token.create_child())
-            tts_consumer_task = session.spawn_tracked_task(
-                self._run_tts_consumer(
-                    session=session,
-                    route=tts_route,
-                    clause_queue=clause_queue,
-                    tts_stopped_event=tts_stopped_event,
-                    parent_token=token,
-                    state=tts_state,
-                    turn_id=handoff.turn_id,
-                    response_id=response_id,
-                    source_mode="llm_stream",
-                    started_at=started,
-                    language=handoff.language,
-                    emit_end_event=False,
-                ),
-                name=f"tts-recv-{session.session_id}-{response_id}",
-            )
-            tts_state.tts_token.attach_task(tts_consumer_task)
+            try:
+                clause_buffer = self._make_clause_buffer()
+                clause_queue = asyncio.Queue(maxsize=_CLAUSE_QUEUE_MAXSIZE)
+                tts_stopped_event = asyncio.Event()
+                tts_state = _TTSTurnState(tts_token=token.create_child())
+                tts_consumer_task = session.spawn_tracked_task(
+                    self._run_tts_consumer(
+                        session=session,
+                        route=tts_route,
+                        clause_queue=clause_queue,
+                        tts_stopped_event=tts_stopped_event,
+                        parent_token=token,
+                        state=tts_state,
+                        turn_id=handoff.turn_id,
+                        response_id=response_id,
+                        source_mode="llm_stream",
+                        started_at=started,
+                        language=handoff.language,
+                        emit_end_event=False,
+                    ),
+                    name=f"tts-recv-{session.session_id}-{response_id}",
+                )
+                tts_state.tts_token.attach_task(tts_consumer_task)
+            except Exception:
+                if llm_permit is not None:
+                    llm_permit.release()
+                    llm_permit = None
+                raise
 
-        provider_gen = self._llm_provider.stream_response(grounded_req, cancel_token=token)
+        provider_gen: Optional[Any] = None
         next_chunk_task: Optional[asyncio.Task[Any]] = None
         cancel_wait_task: Optional[asyncio.Task[Any]] = None
         handoff_cancelled = False
         try:
+            provider_gen = active_llm_provider.stream_response(grounded_req, cancel_token=token)
             cancel_wait_task = asyncio.create_task(token.cancel_event.wait())
             while self._is_active(session, token):
                 if next_chunk_task is None:
@@ -1225,6 +1481,15 @@ class StreamingResponseCoordinator:
                                 )
         except StreamingLLMError as exc:
             stream_fallback_reason = exc.code
+            if llm_permit is not None and not token.is_cancelled:
+                llm_permit.record_failure(
+                    normalize_provider_error(
+                        exc,
+                        layer="llm",
+                        provider=active_llm_provider_name,
+                        partial_output_emitted=token_index > 0,
+                    )
+                )
             logger.warning(
                 "Streaming LLM failed; falling back to deterministic summary",
                 extra={
@@ -1242,6 +1507,15 @@ class StreamingResponseCoordinator:
             raise
         except Exception as exc:
             stream_fallback_reason = "llm_provider_error"
+            if llm_permit is not None and not token.is_cancelled:
+                llm_permit.record_failure(
+                    normalize_provider_error(
+                        exc,
+                        layer="llm",
+                        provider=active_llm_provider_name,
+                        partial_output_emitted=token_index > 0,
+                    )
+                )
             logger.warning(
                 "Unexpected streaming LLM exception; falling back to deterministic summary",
                 extra={
@@ -1254,6 +1528,8 @@ class StreamingResponseCoordinator:
                 },
             )
         finally:
+            if llm_permit is not None and (handoff_cancelled or not self._is_active(session, token)):
+                llm_permit.release()
             is_cancelled_exit = handoff_cancelled or not self._is_active(session, token)
             # Gap G4 / M25-M3: synchronously stop TTS token, signal sender stop, and cancel
             # consumer task BEFORE awaiting next_chunk_task (provider_gen.__anext__) or
@@ -1283,24 +1559,33 @@ class StreamingResponseCoordinator:
             if cancel_wait_task is not None and not cancel_wait_task.done():
                 cancel_wait_task.cancel()
                 await asyncio.gather(cancel_wait_task, return_exceptions=True)
-            try:
-                await provider_gen.aclose()
-            except Exception as exc:
-                logger.warning(
-                    "Failed closing LLM provider generator",
-                    extra={"event": "llm.generator_close_error", "data": {"error_type": type(exc).__name__}},
-                )
+            if provider_gen is not None:
+                try:
+                    await provider_gen.aclose()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed closing LLM provider generator",
+                        extra={"event": "llm.generator_close_error", "data": {"error_type": type(exc).__name__}},
+                    )
             if is_cancelled_exit and tts_consumer_task is not None:
                 with anyio.move_on_after(0.8, shield=True):
                     await asyncio.gather(tts_consumer_task, return_exceptions=True)
                 tts_consumer_task = None
 
         if not self._is_active(session, token):
+            if llm_permit is not None:
+                llm_permit.release()
             return
 
         full_text = "".join(accumulated_parts).strip()
         if stream_fallback_reason is None and not full_text:
             stream_fallback_reason = "llm_empty_output"
+
+        if llm_permit is not None:
+            if stream_fallback_reason is None:
+                llm_permit.record_success()
+            else:
+                llm_permit.release()
 
         # Determine Case A vs Case B before emitting llm.response_end (M24-H4, M24-M8).
         case_a_retry = False
@@ -1326,6 +1611,7 @@ class StreamingResponseCoordinator:
                     tts_consumer_task = None
             end_payload = {
                 "full_text": result.response_text,
+                "provider": active_llm_provider_name,
                 "ttft_ms": ttft_ms,
                 "total_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 "grounded": True,
@@ -1355,6 +1641,7 @@ class StreamingResponseCoordinator:
                 )
             end_payload = {
                 "full_text": full_text,
+                "provider": active_llm_provider_name,
                 "ttft_ms": ttft_ms,
                 "total_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 "grounded": True,

@@ -8,8 +8,10 @@ LLMResponseMode = Literal["llm_stream", "deterministic"]
 LLMErrorCode = Literal[
     "llm_not_configured",
     "llm_auth_error",
+    "llm_quota_exhausted",
     "llm_rate_limited",
     "llm_provider_error",
+    "llm_protocol_error",
     "llm_connect_timeout",
     "llm_first_token_timeout",
     "llm_stream_timeout",
@@ -30,12 +32,14 @@ class StreamingLLMError(Exception):
         *,
         retryable: bool = True,
         status_code: Optional[int] = None,
+        retry_after_seconds: Optional[float] = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
         self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass(frozen=True)

@@ -46,6 +46,19 @@ from app.services.streaming.protocol import (
     unpack_binary_frame,
     validate_json_envelope,
 )
+from app.services.streaming.llm.router import (
+    LLMConfigurationError,
+    LLMProviderRouter,
+    LLMRouteDecision,
+)
+from app.services.streaming.providers.errors import (
+    ProviderCircuitOpenError,
+    normalize_provider_error,
+)
+from app.services.streaming.providers.resilience import (
+    CircuitPermit,
+    ProviderCircuitRegistry,
+)
 from app.services.streaming.stt.base import StreamingSTTSession, STTSessionConfig
 from app.services.streaming.stt.events import (
     STTCapabilityError,
@@ -115,6 +128,8 @@ class StreamingSession:
         registry: ActiveStreamRegistry,
         stt_router: Optional[STTProviderRouter] = None,
         tts_router: Optional[TTSProviderRouter] = None,
+        llm_router: Optional[LLMProviderRouter] = None,
+        circuit_registry: Optional[ProviderCircuitRegistry] = None,
         on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
         response_coordinator: Optional[Any] = None,
         vad_engine: Optional[VADEngine] = None,
@@ -139,6 +154,8 @@ class StreamingSession:
         self.registry = registry
         self._stt_router = stt_router
         self._tts_router = tts_router
+        self._llm_router = llm_router
+        self._circuit_registry = circuit_registry
         self._on_final_transcript = on_final_transcript
         self._response_coordinator = response_coordinator
         self._vad_pipeline: Optional[EndpointingStateMachine] = (
@@ -174,6 +191,7 @@ class StreamingSession:
 
         self._stt_route: Optional[STTRouteDecision] = None
         self._tts_route: Optional[TTSRouteDecision] = None
+        self._llm_route: Optional[LLMRouteDecision] = None
         self._tts_session_active: bool = False
         self._tts_active_owner: Optional[TurnCancellationToken] = None
         self._goodbye_token: Optional[TurnCancellationToken] = None
@@ -621,6 +639,10 @@ class StreamingSession:
     @property
     def active_tts_route(self) -> Optional[TTSRouteDecision]:
         return self._tts_route
+
+    @property
+    def active_llm_route(self) -> Optional[LLMRouteDecision]:
+        return self._llm_route
 
     @property
     def is_tts_session_active(self) -> bool:
@@ -1711,6 +1733,14 @@ class StreamingSession:
                 requested_provider=raw_provider,
                 requested_mode=raw_mode,  # type: ignore[arg-type]
             )
+        except ProviderCircuitOpenError as exc:
+            self._emit_error(
+                exc.code,
+                exc.message,
+                recoverable=True,
+                retryable=False,
+            )
+            return False, False, None
         except (STTCapabilityError, STTConfigurationError) as exc:
             if explicit or not is_start:
                 self._emit_error(
@@ -1813,7 +1843,11 @@ class StreamingSession:
                 eff_provider = self._tts_route.provider_name
             if eff_codec is None:
                 eff_codec = self._tts_route.codec_name
-            if eff_voice_id is None:
+            if (
+                eff_voice_id is None
+                and eff_provider is not None
+                and eff_provider.strip().lower() == self._tts_route.provider_name
+            ):
                 eff_voice_id = self._tts_route.voice_id
 
         try:
@@ -1822,6 +1856,14 @@ class StreamingSession:
                 requested_codec=eff_codec,
                 requested_voice_id=eff_voice_id,
             )
+        except ProviderCircuitOpenError as exc:
+            self._emit_error(
+                exc.code,
+                exc.message,
+                recoverable=True,
+                retryable=False,
+            )
+            return False, False, None
         except (TTSVoiceValidationError, TTSCapabilityError, TTSConfigurationError) as exc:
             if explicit or not is_start or exc.code != "tts_not_configured":
                 self._emit_error(
@@ -1848,6 +1890,77 @@ class StreamingSession:
         if should_update:
             self._tts_route = decision
         return True
+
+    def _effective_llm_router(self) -> Optional[LLMProviderRouter]:
+        if (
+            self._response_coordinator is not None
+            and getattr(self._response_coordinator, "_llm_router", None) is None
+        ):
+            return None
+        if self._llm_router is not None:
+            return self._llm_router
+        if self._response_coordinator is not None:
+            return getattr(self._response_coordinator, "_llm_router", None)
+        return None
+
+    def _validate_llm_route(
+        self,
+        payload: dict[str, Any],
+        *,
+        is_start: bool,
+    ) -> tuple[bool, bool, Optional[LLMRouteDecision]]:
+        """Validate optional llm_provider through `LLMProviderRouter` without mutating state."""
+        raw_provider = payload.get("llm_provider")
+        explicit = raw_provider is not None
+        if raw_provider is not None and (
+            not isinstance(raw_provider, str) or not raw_provider.strip()
+        ):
+            self._emit_error(
+                "invalid_llm_provider",
+                "llm_provider must be a non-empty string.",
+                recoverable=True,
+                retryable=False,
+            )
+            return False, False, None
+
+        llm_router = self._effective_llm_router()
+        if llm_router is None:
+            if explicit:
+                self._emit_error(
+                    "llm_disabled",
+                    "Streaming LLM router is not enabled on this server.",
+                    recoverable=True,
+                    retryable=False,
+                )
+                return False, False, None
+            return True, False, None
+
+        if not is_start and not explicit:
+            return True, False, self._llm_route
+
+        try:
+            decision = llm_router.resolve(requested_provider=raw_provider)
+        except ProviderCircuitOpenError as exc:
+            self._emit_error(
+                exc.code,
+                exc.message,
+                recoverable=True,
+                retryable=False,
+            )
+            return False, False, None
+        except LLMConfigurationError as exc:
+            if explicit or not is_start or exc.code != "llm_not_configured":
+                self._emit_error(
+                    exc.code,
+                    exc.message,
+                    recoverable=True,
+                    retryable=False,
+                )
+                return False, False, None
+            # Keyless dev/CI startup degrades cleanly to llm_provider="none".
+            return True, True, None
+
+        return True, True, decision
 
     async def _handle_session_start(self, payload: dict[str, Any]) -> Optional[int]:
         req_mode = payload.get("response_mode")
@@ -1889,6 +2002,9 @@ class StreamingSession:
         tts_ok, tts_upd, tts_dec = self._validate_tts_route(payload, is_start=True)
         if not tts_ok:
             return None
+        llm_ok, llm_upd, llm_dec = self._validate_llm_route(payload, is_start=True)
+        if not llm_ok:
+            return None
 
         if req_mode is not None:
             self.response_mode = req_mode
@@ -1896,6 +2012,8 @@ class StreamingSession:
             self._stt_route = stt_dec
         if tts_upd:
             self._tts_route = tts_dec
+        if llm_upd:
+            self._llm_route = llm_dec
 
         try:
             session_state = await self.session_store.get_session(self.session_id)
@@ -1942,14 +2060,42 @@ class StreamingSession:
         )
         stt_fallback_used = route.fallback_used if route is not None else False
 
+        llm_route = self._llm_route
+        coord_llm_enabled = bool(
+            getattr(
+                getattr(self._response_coordinator, "_settings", None),
+                "streaming_llm_enabled",
+                True,
+            )
+        )
         llm_streaming = bool(
             self._response_coordinator is not None
-            and self._response_coordinator.is_llm_streaming_ready
+            and (
+                self._response_coordinator.is_llm_streaming_ready
+                or (
+                    llm_route is not None
+                    and llm_route.provider.is_configured
+                    and coord_llm_enabled
+                )
+            )
+        )
+        llm_provider = (
+            llm_route.provider_name
+            if llm_streaming and llm_route is not None
+            else (
+                self._response_coordinator.default_llm_provider_name
+                if llm_streaming and self._response_coordinator is not None
+                else "none"
+            )
         )
         llm_model = (
-            self._response_coordinator.model_name
-            if self._response_coordinator is not None and llm_streaming
-            else None
+            llm_route.provider.model_name
+            if llm_route is not None and llm_streaming
+            else (
+                self._response_coordinator.model_name
+                if self._response_coordinator is not None and llm_streaming
+                else None
+            )
         )
 
         # Honest capability advertisement: gate tts_streaming on coordinator presence (M24-H1).
@@ -1971,6 +2117,7 @@ class StreamingSession:
                 "stt_streaming": stt_streaming,
                 "stt_mode": stt_mode,
                 "stt_fallback_used": stt_fallback_used,
+                "llm_provider": llm_provider,
                 "llm_streaming": llm_streaming,
                 "llm_model": llm_model,
                 "tts_provider": tts_route.provider_name if tts_streaming and tts_route else "none",
@@ -2000,6 +2147,7 @@ class StreamingSession:
                     "stt_provider": stt_provider,
                     "stt_mode": stt_mode,
                     "stt_streaming": stt_streaming,
+                    "llm_provider": llm_provider,
                     "llm_streaming": llm_streaming,
                     "tts_provider": tts_route.provider_name if tts_streaming and tts_route else "none",
                     "tts_streaming": tts_streaming,
@@ -2075,7 +2223,7 @@ class StreamingSession:
                     )
                     return None
 
-        # Step C: Validate optional STT and TTS routes without mutating state.
+        # Step C: Validate optional STT, TTS, and LLM routes without mutating state.
         prev_route = self._stt_route
         ok, should_update_route, new_route = self._validate_stt_route(payload, is_start=False)
         if not ok:
@@ -2085,6 +2233,12 @@ class StreamingSession:
             payload, is_start=False
         )
         if not tts_ok:
+            return None
+
+        llm_ok, should_update_llm, new_llm_route = self._validate_llm_route(
+            payload, is_start=False
+        )
+        if not llm_ok:
             return None
 
         # Step D: Commit all validated changes atomically.
@@ -2103,6 +2257,8 @@ class StreamingSession:
             self._stt_route = new_route
         if should_update_tts:
             self._tts_route = new_tts_route
+        if should_update_llm:
+            self._llm_route = new_llm_route
         route_changed = self._stt_route != prev_route
         if route_changed and self._vad_pipeline is not None and not vad_changed:
             self._vad_pipeline.reset("config_changed")
@@ -2119,6 +2275,7 @@ class StreamingSession:
                     "response_mode": self.response_mode,
                     "stt_provider": self._stt_route.provider_name if self._stt_route else "none",
                     "stt_mode": self._stt_route.effective_mode if self._stt_route else "none",
+                    "llm_provider": self._llm_route.provider_name if self._llm_route else "none",
                     "tts_provider": self._tts_route.provider_name if self._tts_route else "none",
                     "tts_codec": self._tts_route.codec_name if self._tts_route else None,
                     "vad_enabled": self._vad_pipeline is not None,
@@ -2236,8 +2393,26 @@ class StreamingSession:
             return None
 
         resolved_turn_id = turn_id or self._allocate_turn_id()
+        stt_permit: Optional[CircuitPermit] = None
+        if self._circuit_registry is not None:
+            try:
+                stt_permit = self._circuit_registry.acquire_permit("stt", route.provider_name)
+            except ProviderCircuitOpenError as exc:
+                self._emit_error(
+                    exc.code,
+                    exc.message,
+                    recoverable=True,
+                    retryable=False,
+                )
+                return None
+
         stt_gen = self.generation_fence.active_generation_id
         stt_token = TurnCancellationToken(generation_id=stt_gen)
+        if stt_permit is not None:
+            async def _release_stt_permit(p: CircuitPermit = stt_permit) -> None:
+                p.release()
+
+            stt_token.register_cleanup(_release_stt_permit)
         stt_cfg = STTSessionConfig(
             session_id=self.session_id,
             turn_id=resolved_turn_id,
@@ -2246,7 +2421,19 @@ class StreamingSession:
             channels=1,
             encoding="pcm_s16le",
         )
-        stt_session = route.provider.create_session(stt_cfg, cancel_token=stt_token)
+        try:
+            stt_session = route.provider.create_session(stt_cfg, cancel_token=stt_token)
+        except asyncio.CancelledError:
+            if stt_permit is not None:
+                stt_permit.release()
+            raise
+        except Exception as exc:
+            if stt_permit is not None:
+                stt_permit.record_failure(
+                    normalize_provider_error(exc, layer="stt", provider=route.provider_name)
+                )
+                stt_permit.release()
+            raise
         self._inflight_stt_tokens.add(stt_token)
         self._active_stt_session = stt_session
         self._active_stt_turn_id = resolved_turn_id
@@ -2255,14 +2442,27 @@ class StreamingSession:
             self.active_turn_id = resolved_turn_id
         self._bind_log_context()
 
-        start_task = self._spawn_task(
-            stt_session.start(),
-            name=f"ws-stt-start-{self.session_id}-{resolved_turn_id}",
-        )
+        try:
+            start_task = self._spawn_task(
+                stt_session.start(),
+                name=f"ws-stt-start-{self.session_id}-{resolved_turn_id}",
+            )
+        except BaseException:
+            if stt_permit is not None:
+                stt_permit.release()
+            self._inflight_stt_tokens.discard(stt_token)
+            if self._active_stt_session is stt_session:
+                self._active_stt_session = None
+                self._active_stt_turn_id = None
+                self._active_stt_token = None
+            await self._close_stt_session_safely(stt_session)
+            raise
         stt_token.attach_task(start_task)
         try:
             await start_task
         except asyncio.CancelledError:
+            if stt_permit is not None:
+                stt_permit.release()
             self._inflight_stt_tokens.discard(stt_token)
             if self._active_stt_session is stt_session:
                 self._active_stt_session = None
@@ -2277,6 +2477,12 @@ class StreamingSession:
                 raise
             return None
         except Exception as exc:
+            if stt_permit is not None:
+                if not stt_token.is_cancelled:
+                    stt_permit.record_failure(
+                        normalize_provider_error(exc, layer="stt", provider=route.provider_name)
+                    )
+                stt_permit.release()
             self._inflight_stt_tokens.discard(stt_token)
             if self._active_stt_session is stt_session:
                 self._active_stt_session = None
@@ -2300,6 +2506,8 @@ class StreamingSession:
             or self._active_stt_session is not stt_session
             or self.state in (StreamLifecycleState.ENDED, StreamLifecycleState.CLOSED)
         ):
+            if stt_permit is not None:
+                stt_permit.release()
             self._inflight_stt_tokens.discard(stt_token)
             if self._active_stt_session is stt_session:
                 self._active_stt_session = None
@@ -2308,16 +2516,31 @@ class StreamingSession:
             await self._close_stt_session_safely(stt_session)
             return None
 
-        consumer_task = self._spawn_task(
-            self._consume_stt_events(
-                stt_session=stt_session,
-                turn_id=resolved_turn_id,
-                stt_gen=stt_gen,
-                stt_token=stt_token,
-                effective_mode=route.effective_mode,
-            ),
-            name=f"ws-stt-events-{self.session_id}-{resolved_turn_id}",
-        )
+        try:
+            consumer_task = self._spawn_task(
+                self._consume_stt_events(
+                    stt_session=stt_session,
+                    turn_id=resolved_turn_id,
+                    stt_gen=stt_gen,
+                    stt_token=stt_token,
+                    effective_mode=route.effective_mode,
+                    stt_permit=stt_permit,
+                    stt_provider_name=route.provider_name,
+                ),
+                name=f"ws-stt-events-{self.session_id}-{resolved_turn_id}",
+            )
+        except BaseException:
+            if stt_permit is not None:
+                stt_permit.release()
+            self._inflight_stt_tokens.discard(stt_token)
+            if self._active_stt_session is stt_session:
+                self._active_stt_session = None
+                self._active_stt_turn_id = None
+                self._active_stt_token = None
+            await self._close_stt_session_safely(stt_session)
+            raise
+        if stt_permit is not None:
+            consumer_task.add_done_callback(lambda _t, p=stt_permit: p.release())
         stt_token.attach_task(consumer_task)
         return stt_session
 
@@ -2586,6 +2809,8 @@ class StreamingSession:
         stt_gen: int,
         stt_token: TurnCancellationToken,
         effective_mode: str,
+        stt_permit: Optional[CircuitPermit] = None,
+        stt_provider_name: Optional[str] = None,
     ) -> None:
         """Normalize provider STT events into v2.0 control envelopes and final handoff."""
         self._bind_log_context()
@@ -2636,6 +2861,11 @@ class StreamingSession:
                         )
                         continue
                     emitted_final = True
+                    if stt_permit is not None:
+                        if event.is_valid:
+                            stt_permit.record_success()
+                        else:
+                            stt_permit.release()
                     final_payload: dict[str, Any] = {
                         "text": event.text,
                         "language": event.language,
@@ -2695,6 +2925,14 @@ class StreamingSession:
                         ):
                             self._dispatch_response_handoff(handoff)
                 elif isinstance(event, STTErrorEvent):
+                    if stt_permit is not None and not stt_token.is_cancelled:
+                        stt_permit.record_failure(
+                            normalize_provider_error(
+                                event,
+                                layer="stt",
+                                provider=stt_provider_name or event.provider or "unknown",
+                            )
+                        )
                     self._emit_error(
                         event.code,
                         event.message,
@@ -2708,6 +2946,14 @@ class StreamingSession:
                 StreamLifecycleState.ENDED,
                 StreamLifecycleState.CLOSED,
             ):
+                if stt_permit is not None:
+                    stt_permit.record_failure(
+                        normalize_provider_error(
+                            exc,
+                            layer="stt",
+                            provider=stt_provider_name or "unknown",
+                        )
+                    )
                 logger.warning(
                     "STT event consumer failed",
                     extra={
@@ -2722,6 +2968,8 @@ class StreamingSession:
                     retryable=True,
                 )
         finally:
+            if stt_permit is not None:
+                stt_permit.release()
             self._inflight_stt_tokens.discard(stt_token)
             if self._active_stt_session is stt_session:
                 self._active_stt_session = None
@@ -2877,6 +3125,8 @@ class StreamingSessionManager:
         registry: ActiveStreamRegistry,
         stt_router: Optional[STTProviderRouter] = None,
         tts_router: Optional[TTSProviderRouter] = None,
+        llm_router: Optional[LLMProviderRouter] = None,
+        circuit_registry: Optional[ProviderCircuitRegistry] = None,
         on_final_transcript: Optional[Callable[[STTTranscriptHandoff], Awaitable[None]]] = None,
         response_coordinator: Optional[Any] = None,
         vad_engine: Optional[VADEngine] = None,
@@ -2898,6 +3148,8 @@ class StreamingSessionManager:
         self._registry = registry
         self._stt_router = stt_router
         self._tts_router = tts_router
+        self._llm_router = llm_router
+        self._circuit_registry = circuit_registry
         self._on_final_transcript = on_final_transcript
         self._response_coordinator = response_coordinator
         self._vad_engine = vad_engine
@@ -2930,6 +3182,8 @@ class StreamingSessionManager:
             registry=self._registry,
             stt_router=self._stt_router,
             tts_router=self._tts_router,
+            llm_router=self._llm_router,
+            circuit_registry=self._circuit_registry,
             on_final_transcript=(
                 self._on_final_transcript if on_final_transcript is None else on_final_transcript
             ),

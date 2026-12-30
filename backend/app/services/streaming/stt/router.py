@@ -5,6 +5,7 @@ import logging
 from typing import Any, Optional
 
 from app.core.config import Settings
+from app.services.streaming.providers.resilience import ProviderCircuitRegistry
 from app.services.streaming.stt.base import StreamingSTTProvider
 from app.services.streaming.stt.events import (
     STTCapabilities,
@@ -47,11 +48,17 @@ class STTProviderRouter:
         default_provider: str = "groq",
         default_mode: STTModeRequest = "auto",
         allow_batch_fallback: bool = False,
+        circuit_registry: Optional[ProviderCircuitRegistry] = None,
     ) -> None:
         self._providers = {k.strip().lower(): v for k, v in providers.items()}
         self._default_provider = default_provider.strip().lower()
         self._default_mode: STTModeRequest = default_mode.strip().lower()  # type: ignore[assignment]
         self._allow_batch_fallback = allow_batch_fallback
+        self._circuit_registry = circuit_registry
+
+    def _check_not_open(self, provider_name: str) -> None:
+        if self._circuit_registry is not None:
+            self._circuit_registry.check_not_open("stt", provider_name)
 
     def _first_configured_streaming(self) -> Optional[StreamingSTTProvider]:
         for provider in self._providers.values():
@@ -131,6 +138,7 @@ class STTProviderRouter:
             if req_provider == "auto":
                 streaming = self._first_configured_streaming()
                 if streaming is not None:
+                    self._check_not_open(streaming.provider_name)
                     return STTRouteDecision(
                         provider=streaming,
                         provider_name=streaming.provider_name,
@@ -142,6 +150,7 @@ class STTProviderRouter:
                 if fallback_allowed:
                     batch = self._first_configured_batch()
                     if batch is not None:
+                        self._check_not_open(batch.provider_name)
                         self._log_batch_fallback(
                             requested_provider=req_provider,
                             selected_provider=batch.provider_name,
@@ -166,6 +175,7 @@ class STTProviderRouter:
             target = self._providers[req_provider]
             if not target.capabilities.supports_streaming_input:
                 if fallback_allowed and target.is_configured():
+                    self._check_not_open(target.provider_name)
                     self._log_batch_fallback(
                         requested_provider=req_provider,
                         selected_provider=target.provider_name,
@@ -191,6 +201,7 @@ class STTProviderRouter:
                 if fallback_allowed:
                     batch = self._first_configured_batch()
                     if batch is not None:
+                        self._check_not_open(batch.provider_name)
                         reason = f"{req_provider}_not_configured"
                         self._log_batch_fallback(
                             requested_provider=req_provider,
@@ -213,6 +224,7 @@ class STTProviderRouter:
                     provider=req_provider,
                 )
 
+            self._check_not_open(target.provider_name)
             return STTRouteDecision(
                 provider=target,
                 provider_name=target.provider_name,
@@ -231,6 +243,7 @@ class STTProviderRouter:
                         "No STT provider is configured for batch mode.",
                         provider=req_provider,
                     )
+                self._check_not_open(batch.provider_name)
                 return STTRouteDecision(
                     provider=batch,
                     provider_name=batch.provider_name,
@@ -246,6 +259,7 @@ class STTProviderRouter:
                     f"STT provider '{req_provider}' credentials are not configured.",
                     provider=req_provider,
                 )
+            self._check_not_open(target.provider_name)
             return STTRouteDecision(
                 provider=target,
                 provider_name=target.provider_name,
@@ -259,6 +273,7 @@ class STTProviderRouter:
         if req_provider == "auto":
             streaming = self._first_configured_streaming()
             if streaming is not None:
+                self._check_not_open(streaming.provider_name)
                 return STTRouteDecision(
                     provider=streaming,
                     provider_name=streaming.provider_name,
@@ -269,6 +284,7 @@ class STTProviderRouter:
                 )
             batch = self._first_configured_batch()
             if batch is not None:
+                self._check_not_open(batch.provider_name)
                 return STTRouteDecision(
                     provider=batch,
                     provider_name=batch.provider_name,
@@ -290,6 +306,7 @@ class STTProviderRouter:
                 f"STT provider '{req_provider}' credentials are not configured.",
                 provider=req_provider,
             )
+        self._check_not_open(target.provider_name)
         effective: STTMode = (
             "streaming" if target.capabilities.supports_streaming_input else "batch"
         )
@@ -308,6 +325,11 @@ class STTProviderRouter:
             name: {
                 **provider.capabilities.to_dict(),
                 "configured": provider.is_configured(),
+                "circuit_state": (
+                    self._circuit_registry.peek_state("stt", name)
+                    if self._circuit_registry is not None
+                    else None
+                ),
             }
             for name, provider in self._providers.items()
         }
@@ -318,8 +340,12 @@ def create_stt_provider_router(
     *,
     groq_stt_service: Optional[GroqWhisperSTTService] = None,
     sarvam_ws_connect_factory: Optional[Any] = None,
+    mock_provider: Optional[StreamingSTTProvider] = None,
+    circuit_registry: Optional[ProviderCircuitRegistry] = None,
 ) -> STTProviderRouter:
     """Build the default VoiceCare v2 STT router from typed `Settings`."""
+    if mock_provider is not None and settings.is_production:
+        raise ValueError("Mock STT provider cannot be registered in production.")
     if groq_stt_service is None:
         validator = AudioValidator(
             min_bytes=settings.stt_min_audio_bytes,
@@ -354,13 +380,17 @@ def create_stt_provider_router(
         model_name=settings.groq_whisper_model,
         max_utterance_bytes=settings.stt_max_utterance_audio_bytes,
     )
+    providers: dict[str, StreamingSTTProvider] = {
+        "sarvam": sarvam_provider,
+        "groq": groq_provider,
+    }
+    if mock_provider is not None:
+        providers["mock"] = mock_provider
 
     return STTProviderRouter(
-        providers={
-            "sarvam": sarvam_provider,
-            "groq": groq_provider,
-        },
+        providers=providers,
         default_provider=settings.stt_provider,
         default_mode=settings.stt_mode.strip().lower(),  # type: ignore[arg-type]
         allow_batch_fallback=settings.stt_allow_batch_fallback,
+        circuit_registry=circuit_registry,
     )

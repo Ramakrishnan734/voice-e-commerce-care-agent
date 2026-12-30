@@ -33,6 +33,7 @@ TTSErrorCode = Literal[
     "tts_first_audio_timeout",
     "tts_stream_timeout",
     "tts_auth_error",
+    "tts_quota_exhausted",
     "tts_rate_limited",
     "tts_upstream_error",
     "tts_invalid_codec",
@@ -94,6 +95,14 @@ class TTSCapabilities:
     supported_codecs: tuple[int, ...]
     supported_sample_rates: tuple[int, ...]
     max_chars_per_message: int
+    sample_rate_by_codec: tuple[tuple[int, int], ...] = ()
+
+    def sample_rate_for_codec(self, codec_id: int) -> int:
+        """Return provider-specific sample rate for `codec_id`, else global codec default."""
+        for mapped_codec, mapped_rate in self.sample_rate_by_codec:
+            if mapped_codec == codec_id:
+                return mapped_rate
+        return CODEC_ID_TO_SAMPLE_RATE[codec_id]
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize safe public capability metadata (zero secrets or URLs)."""
@@ -166,6 +175,7 @@ class TTSErrorEvent:
     message: str
     retryable: bool
     status_code: Optional[int] = None
+    retry_after_seconds: Optional[float] = None
     event_type: str = "tts.error"
 
 

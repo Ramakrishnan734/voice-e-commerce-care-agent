@@ -35,8 +35,22 @@ from app.services.otp import create_otp_delivery_service
 from app.services.redis_client import close_redis_client, create_redis_client
 from app.services.session_store import RedisSessionStore
 from app.services.streaming.lifecycle import ActiveStreamRegistry
-from app.services.streaming.llm import GroqResponseStreamer, StreamingResponseCoordinator
+from app.services.streaming.llm import (
+    GroqResponseStreamer,
+    StreamingResponseCoordinator,
+)
+from app.services.streaming.llm.mock_streamer import MockResponseStreamer
+from app.services.streaming.llm.openai_compatible_streamer import (
+    OpenAICompatibleResponseStreamer,
+)
+from app.services.streaming.llm.router import LLMProviderRouter, create_llm_provider_router
+from app.services.streaming.providers.capabilities import (
+    ProviderCapabilityRegistry,
+    ProviderMetadata,
+)
+from app.services.streaming.providers.resilience import ProviderCircuitRegistry
 from app.services.streaming.session_manager import StreamingSessionManager
+from app.services.streaming.stt.providers.mock import MockStreamingSTTProvider
 from app.services.streaming.stt.router import create_stt_provider_router
 from app.services.streaming.tts import (
     ElevenLabsStreamingTTSProvider,
@@ -45,6 +59,7 @@ from app.services.streaming.tts import (
     TTSProviderRouter,
     create_tts_provider_router,
 )
+from app.services.streaming.tts.providers.sarvam import SarvamBulbulStreamingTTSProvider
 from app.services.streaming.vad import (
     BargeInConfig,
     EndpointingConfig,
@@ -118,20 +133,35 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             otp_delivery=otp_delivery_service,
         )
         stt_provider_norm = app_settings.stt_provider.strip().lower()
-        if stt_provider_norm in ("sarvam", "auto"):
+        if stt_provider_norm in ("sarvam", "auto", "mock"):
             stt_service = create_stt_service(
                 app_settings.model_copy(update={"stt_provider": "groq"})
             )
         else:
             stt_service = create_stt_service(app_settings)
         tts_service = create_tts_service(app_settings)
+        circuit_registry = ProviderCircuitRegistry(
+            enabled=app_settings.provider_circuit_breaker_enabled,
+            failure_threshold=app_settings.provider_circuit_failure_threshold,
+            recovery_timeout_seconds=app_settings.provider_circuit_recovery_seconds,
+        )
+        mock_stt = (
+            MockStreamingSTTProvider()
+            if (not app_settings.is_production and stt_provider_norm == "mock")
+            else None
+        )
         stt_router = create_stt_provider_router(
             app_settings,
             groq_stt_service=stt_service if isinstance(stt_service, GroqWhisperSTTService) else None,
+            mock_provider=mock_stt,
+            circuit_registry=circuit_registry,
         )
-        llm_streamer: Optional[GroqResponseStreamer] = None
+
+        owned_llm_providers: list[object] = []
+        llm_router: Optional[LLMProviderRouter] = None
+        llm_streamer: Optional[object] = None
         if app_settings.streaming_llm_enabled:
-            llm_streamer = GroqResponseStreamer(
+            groq_llm = GroqResponseStreamer(
                 api_key=app_settings.groq_api_key,
                 model=app_settings.groq_response_model,
                 base_url=app_settings.groq_api_base_url,
@@ -141,31 +171,174 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 temperature=app_settings.llm_stream_temperature,
                 max_tokens=app_settings.llm_stream_max_tokens,
             )
+            owned_llm_providers.append(groq_llm)
+            openai_compat_llm = OpenAICompatibleResponseStreamer(
+                api_key=app_settings.openai_compat_api_key,
+                base_url=app_settings.openai_compat_base_url,
+                model=app_settings.openai_compat_model,
+                provider_name="openai_compatible",
+                is_production=app_settings.is_production,
+                connect_timeout_seconds=app_settings.llm_stream_connect_timeout_seconds,
+                first_token_timeout_seconds=app_settings.llm_stream_first_token_timeout_seconds,
+                overall_timeout_seconds=app_settings.llm_stream_timeout_seconds,
+                temperature=app_settings.llm_stream_temperature,
+                max_tokens=app_settings.llm_stream_max_tokens,
+            )
+            owned_llm_providers.append(openai_compat_llm)
+            mock_llm = (
+                MockResponseStreamer()
+                if (
+                    not app_settings.is_production
+                    and app_settings.llm_provider.strip().lower() == "mock"
+                )
+                else None
+            )
+            if mock_llm is not None:
+                owned_llm_providers.append(mock_llm)
+            llm_router = create_llm_provider_router(
+                app_settings,
+                groq_provider=groq_llm,
+                openai_compat_provider=openai_compat_llm,
+                mock_provider=mock_llm,
+                circuit_registry=circuit_registry,
+            )
+            llm_streamer = (
+                llm_router.get_default_provider_obj() or groq_llm
+                if llm_router is not None
+                else groq_llm
+            )
 
+        owned_tts_providers: list[StreamingTTSProvider] = []
         tts_streaming_provider: Optional[StreamingTTSProvider] = None
         tts_router: Optional[TTSProviderRouter] = None
         if app_settings.streaming_tts_enabled:
-            if app_settings.tts_provider.strip().lower() == "mock":
+            el_tts = ElevenLabsStreamingTTSProvider(
+                api_key=app_settings.elevenlabs_api_key,
+                base_url=app_settings.elevenlabs_base_url,
+                model_id=app_settings.elevenlabs_model_id,
+                connect_timeout_seconds=app_settings.tts_connect_timeout_seconds,
+                first_audio_timeout_seconds=app_settings.tts_first_audio_timeout_seconds,
+                stream_timeout_seconds=app_settings.tts_stream_timeout_seconds,
+            )
+            owned_tts_providers.append(el_tts)
+            sarvam_tts = SarvamBulbulStreamingTTSProvider(
+                api_key=app_settings.sarvam_api_key,
+                ws_url=app_settings.sarvam_tts_ws_url,
+                model=app_settings.sarvam_tts_model,
+                default_language=app_settings.sarvam_tts_language,
+                default_speaker=app_settings.sarvam_tts_speaker,
+                connect_timeout_seconds=app_settings.tts_connect_timeout_seconds,
+                first_audio_timeout_seconds=app_settings.tts_first_audio_timeout_seconds,
+                stream_timeout_seconds=app_settings.tts_stream_timeout_seconds,
+                is_production=app_settings.is_production,
+            )
+            owned_tts_providers.append(sarvam_tts)
+            mock_tts: Optional[MockStreamingTTSProvider] = None
+            if (
+                not app_settings.is_production
+                and app_settings.tts_provider.strip().lower() == "mock"
+            ):
                 mock_tts = MockStreamingTTSProvider()
+                owned_tts_providers.append(mock_tts)
+            tts_router = create_tts_provider_router(
+                app_settings,
+                elevenlabs_provider=el_tts,
+                sarvam_provider=sarvam_tts,
+                mock_provider=mock_tts,
+                circuit_registry=circuit_registry,
+            )
+            tts_norm = app_settings.tts_provider.strip().lower()
+            if tts_norm == "mock" and mock_tts is not None:
                 tts_streaming_provider = mock_tts
-                tts_router = create_tts_provider_router(app_settings, mock_provider=mock_tts)
+            elif tts_norm == "sarvam":
+                tts_streaming_provider = sarvam_tts
             else:
-                el_tts = ElevenLabsStreamingTTSProvider(
-                    api_key=app_settings.elevenlabs_api_key,
-                    base_url=app_settings.elevenlabs_base_url,
-                    model_id=app_settings.elevenlabs_model_id,
-                    connect_timeout_seconds=app_settings.tts_connect_timeout_seconds,
-                    first_audio_timeout_seconds=app_settings.tts_first_audio_timeout_seconds,
-                    stream_timeout_seconds=app_settings.tts_stream_timeout_seconds,
-                )
                 tts_streaming_provider = el_tts
-                tts_router = create_tts_provider_router(app_settings, elevenlabs_provider=el_tts)
+
+        provider_registry = ProviderCapabilityRegistry()
+        for prov_name, stt_prov in stt_router._providers.items():
+            stt_caps = stt_prov.capabilities
+            provider_registry.register(
+                "stt",
+                prov_name,
+                metadata=ProviderMetadata(
+                    layer="stt",
+                    provider_name=prov_name,
+                    model_name=stt_caps.model_name,
+                    is_mock=(prov_name == "mock"),
+                    supports_streaming_io=stt_caps.supports_streaming_input,
+                    verification_tiers=(
+                        ("mock_tested",)
+                        if prov_name == "mock"
+                        else ("doc_verified", "code_inspected", "mock_tested")
+                    ),
+                    supports_cancellation=stt_caps.supports_cancellation,
+                    api_protocol=(
+                        "in_memory_mock"
+                        if prov_name == "mock"
+                        else ("websocket" if stt_caps.supports_streaming_input else "http_batch")
+                    ),
+                ),
+                layer_capabilities=stt_caps,
+                is_configured_fn=stt_prov.is_configured,
+                circuit_state_fn=lambda p=prov_name: circuit_registry.peek_state("stt", p),
+            )
+        if llm_router is not None:
+            for prov_name, llm_prov in llm_router._providers.items():
+                llm_caps = llm_prov.capabilities
+                provider_registry.register(
+                    "llm",
+                    prov_name,
+                    metadata=ProviderMetadata(
+                        layer="llm",
+                        provider_name=prov_name,
+                        model_name=llm_caps.model_name,
+                        is_mock=(prov_name == "mock"),
+                        supports_streaming_io=llm_caps.supports_token_streaming,
+                        verification_tiers=(
+                            ("mock_tested",)
+                            if prov_name == "mock"
+                            else ("doc_verified", "code_inspected", "mock_tested")
+                        ),
+                        supports_cancellation=llm_caps.supports_cancellation,
+                        api_protocol=("in_memory_mock" if prov_name == "mock" else "http_sse"),
+                    ),
+                    layer_capabilities=llm_caps,
+                    is_configured_fn=lambda obj=llm_prov: obj.is_configured,
+                    circuit_state_fn=lambda p=prov_name: circuit_registry.peek_state("llm", p),
+                )
+        if tts_router is not None:
+            for prov_name, tts_prov in tts_router._providers.items():
+                tts_caps = tts_prov.capabilities
+                provider_registry.register(
+                    "tts",
+                    prov_name,
+                    metadata=ProviderMetadata(
+                        layer="tts",
+                        provider_name=prov_name,
+                        model_name=tts_caps.model_name,
+                        is_mock=(prov_name == "mock"),
+                        supports_streaming_io=tts_caps.supports_streaming_output,
+                        verification_tiers=(
+                            ("mock_tested",)
+                            if prov_name == "mock"
+                            else ("doc_verified", "code_inspected", "mock_tested")
+                        ),
+                        supports_cancellation=True,
+                        api_protocol=("in_memory_mock" if prov_name == "mock" else "websocket"),
+                    ),
+                    layer_capabilities=tts_caps,
+                    is_configured_fn=lambda obj=tts_prov: obj.is_configured,
+                    circuit_state_fn=lambda p=prov_name: circuit_registry.peek_state("tts", p),
+                )
 
         response_coordinator: Optional[StreamingResponseCoordinator] = None
         if app_settings.streaming_llm_enabled or app_settings.streaming_tts_enabled:
             response_coordinator = StreamingResponseCoordinator(
                 orchestrator=orchestrator,
-                llm_provider=llm_streamer,
+                llm_provider=llm_streamer,  # type: ignore[arg-type]
+                llm_router=llm_router,
+                circuit_registry=circuit_registry,
                 settings=app_settings,
             )
         active_stream_registry = ActiveStreamRegistry(
@@ -175,7 +348,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             session_store=session_store,
             registry=active_stream_registry,
             stt_router=stt_router,
+            llm_router=llm_router,
             tts_router=tts_router,
+            circuit_registry=circuit_registry,
             response_coordinator=response_coordinator,
             vad_engine=vad_engine,
             vad_config=vad_config,
@@ -206,8 +381,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fastapi_app.state.stt_service = stt_service
         fastapi_app.state.stt_router = stt_router
         fastapi_app.state.llm_streamer = llm_streamer
+        fastapi_app.state.llm_router = llm_router
         fastapi_app.state.tts_provider = tts_streaming_provider
         fastapi_app.state.tts_router = tts_router
+        fastapi_app.state.provider_registry = provider_registry
+        fastapi_app.state.circuit_registry = circuit_registry
         fastapi_app.state.response_coordinator = response_coordinator
         fastapi_app.state.vad_engine = vad_engine
         fastapi_app.state.tts_service = tts_service
@@ -227,17 +405,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         finally:
             await active_stream_registry.close_all("server_shutdown")
             await orchestrator.wait_for_inflight_commits(timeout=5.0)
-            if tts_streaming_provider is not None:
+            for tts_prov in owned_tts_providers:
                 try:
-                    await tts_streaming_provider.close()
+                    await tts_prov.close()
                 except Exception as exc:
                     logger.warning(
                         "Error closing streaming TTS provider during shutdown",
                         extra={"event": "app.shutdown_error", "data": {"error_type": type(exc).__name__}},
                     )
-            if llm_streamer is not None:
+            for llm_prov in owned_llm_providers:
                 try:
-                    await llm_streamer.close()
+                    await llm_prov.close()  # type: ignore[attr-defined]
                 except Exception as exc:
                     logger.warning(
                         "Error closing streaming LLM client during shutdown",
