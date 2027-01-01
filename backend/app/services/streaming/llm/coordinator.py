@@ -2,7 +2,6 @@
 
 import asyncio
 from dataclasses import dataclass
-import inspect
 import logging
 import time
 from typing import TYPE_CHECKING, Any, Optional
@@ -17,6 +16,7 @@ from app.services.streaming.lifecycle import (
     ResponseHistoryContext,
     StreamLifecycleState,
     TurnCancellationToken,
+    _callable_accepts_kwarg,
 )
 from app.services.streaming.llm.base import StreamingLLMProvider
 from app.services.streaming.llm.events import StreamingLLMError
@@ -965,13 +965,7 @@ class StreamingResponseCoordinator:
         # Phase 1 + Phase 2 split-lock commit (uses internal raw_text for spoken mobile OTP auth).
         try:
             commit_fn = self._orchestrator.run_streaming_turn_commit
-            try:
-                commit_params = inspect.signature(commit_fn).parameters
-            except (TypeError, ValueError):
-                commit_params = {}
-            accepts_response_id = "response_id" in commit_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in commit_params.values()
-            )
+            accepts_response_id = _callable_accepts_kwarg(commit_fn, "response_id")
             if accepts_response_id:
                 outcome = await commit_fn(
                     session.session_id,
@@ -1347,138 +1341,198 @@ class StreamingResponseCoordinator:
                 raise
 
         provider_gen: Optional[Any] = None
-        next_chunk_task: Optional[asyncio.Task[Any]] = None
-        cancel_wait_task: Optional[asyncio.Task[Any]] = None
+        stream_task: Optional[asyncio.Task[None]] = None
+        stall_handle: Optional[asyncio.TimerHandle] = None
+        pending_stall_put: Optional[asyncio.Task[bool]] = None
+        stream_finished = False
         handoff_cancelled = False
-        try:
-            provider_gen = active_llm_provider.stream_response(grounded_req, cancel_token=token)
-            cancel_wait_task = asyncio.create_task(token.cancel_event.wait())
-            while self._is_active(session, token):
-                if next_chunk_task is None:
-                    next_chunk_task = asyncio.create_task(provider_gen.__anext__())
+        loop = asyncio.get_running_loop()
 
-                wait_timeout: Optional[float] = None
-                if buffer_deadline is not None:
-                    wait_timeout = max(0.0, buffer_deadline - time.perf_counter())
+        def _cancel_stall_timer() -> None:
+            nonlocal stall_handle
+            if stall_handle is not None:
+                stall_handle.cancel()
+                stall_handle = None
 
-                done, _ = await asyncio.wait(
-                    {next_chunk_task, cancel_wait_task},
-                    timeout=wait_timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done:
-                    # Non-resetting stall timer fired: flush partial clause without cancelling SSE.
-                    if (
-                        clause_buffer is not None
-                        and clause_queue is not None
-                        and tts_stopped_event is not None
-                    ):
-                        partial = clause_buffer.flush_pending_on_timeout()
-                        buffer_deadline = None
-                        if partial:
-                            await _put_clause_or_stop(
-                                clause_queue,
-                                partial,
-                                tts_stopped_event=tts_stopped_event,
-                                cancel_event=token.cancel_event,
-                            )
-                    continue
-
-                if cancel_wait_task in done and token.is_cancelled:
-                    break
-
-                task_done = next_chunk_task
-                next_chunk_task = None
+        def _on_stall_timer() -> None:
+            nonlocal stall_handle, buffer_deadline, pending_stall_put
+            stall_handle = None
+            if (
+                stream_finished
+                or stream_fallback_reason is not None
+                or not self._is_active(session, token)
+                or clause_buffer is None
+                or clause_queue is None
+                or tts_stopped_event is None
+                or tts_stopped_event.is_set()
+                or token.cancel_event.is_set()
+            ):
+                return
+            partial = clause_buffer.flush_pending_on_timeout()
+            buffer_deadline = None
+            if not partial:
+                return
+            if not clause_queue.full() and pending_stall_put is None:
                 try:
-                    chunk = task_done.result()
-                except StopAsyncIteration:
-                    break
-
-                if not self._is_active(session, token):
-                    break
-                if chunk.finish_reason is not None:
-                    finish_reason = chunk.finish_reason
-                if not chunk.text:
-                    continue
-                san_res = sanitizer.feed(chunk.text)
-                if san_res.tripped_reason is not None:
-                    stream_fallback_reason = san_res.tripped_reason
-                    break
-                if san_res.emit_text:
-                    enqueued = session.send_control_event(
-                        "llm.token",
-                        {"delta": san_res.emit_text, "index": token_index},
-                        turn_id=handoff.turn_id,
-                        response_id=response_id,
-                        generation_id=token.generation_id,
-                        fenced=True,
-                        cancel_token=token,
+                    clause_queue.put_nowait(partial)
+                    return
+                except asyncio.QueueFull:
+                    pass
+            if pending_stall_put is None:
+                pending_stall_put = loop.create_task(
+                    _put_clause_or_stop(
+                        clause_queue,
+                        partial,
+                        tts_stopped_event=tts_stopped_event,
+                        cancel_event=token.cancel_event,
                     )
-                    if not enqueued:
-                        if not self._is_active(session, token):
-                            break
-                        stream_fallback_reason = "llm_downlink_backpressure"
+                )
+
+        def _arm_stall_timer_if_needed() -> None:
+            nonlocal buffer_deadline, stall_handle
+            if clause_buffer is None or clause_buffer.pending_char_count == 0:
+                buffer_deadline = None
+                _cancel_stall_timer()
+                return
+            if (
+                stream_finished
+                or stream_fallback_reason is not None
+                or not self._is_active(session, token)
+                or (tts_stopped_event is not None and tts_stopped_event.is_set())
+            ):
+                _cancel_stall_timer()
+                return
+            if pending_stall_put is not None:
+                return
+            if buffer_deadline is None:
+                buffer_deadline = time.perf_counter() + max_delay_s
+            if stall_handle is None:
+                stall_handle = loop.call_later(
+                    max(0.0, buffer_deadline - time.perf_counter()),
+                    _on_stall_timer,
+                )
+
+        async def _consume_llm_stream() -> None:
+            nonlocal finish_reason, stream_fallback_reason, ttft_ms, token_index
+            nonlocal pending_stall_put, stream_finished, buffer_deadline
+            assert provider_gen is not None
+            try:
+                async for chunk in provider_gen:
+                    if not self._is_active(session, token):
+                        _cancel_stall_timer()
                         break
-                    if ttft_ms is None:
-                        ttft_ms = round((time.perf_counter() - stream_started) * 1000.0, 2)
-                    accumulated_parts.append(san_res.emit_text)
-                    if token.history_context is not None:
-                        token.history_context.emitted_parts.append(san_res.emit_text)
-                    token_index += 1
-                    if (
-                        clause_buffer is not None
-                        and clause_queue is not None
-                        and tts_stopped_event is not None
-                    ):
-                        ready_clauses = clause_buffer.feed(san_res.emit_text)
-                        for clause in ready_clauses:
-                            await _put_clause_or_stop(
-                                clause_queue,
-                                clause,
-                                tts_stopped_event=tts_stopped_event,
-                                cancel_event=token.cancel_event,
-                            )
-                        if clause_buffer.pending_char_count == 0:
-                            buffer_deadline = None
-                        elif buffer_deadline is None:
-                            buffer_deadline = time.perf_counter() + max_delay_s
-
-            if stream_fallback_reason is None and self._is_active(session, token):
-                tail_res = sanitizer.flush()
-                if tail_res.tripped_reason is not None:
-                    stream_fallback_reason = tail_res.tripped_reason
-                elif tail_res.emit_text:
-                    enqueued = session.send_control_event(
-                        "llm.token",
-                        {"delta": tail_res.emit_text, "index": token_index},
-                        turn_id=handoff.turn_id,
-                        response_id=response_id,
-                        generation_id=token.generation_id,
-                        fenced=True,
-                        cancel_token=token,
-                    )
-                    if not enqueued:
-                        if self._is_active(session, token):
-                            stream_fallback_reason = "llm_downlink_backpressure"
-                    else:
+                    if chunk.finish_reason is not None:
+                        finish_reason = chunk.finish_reason
+                    if not chunk.text:
+                        continue
+                    san_res = sanitizer.feed(chunk.text)
+                    if san_res.tripped_reason is not None:
+                        stream_fallback_reason = san_res.tripped_reason
+                        _cancel_stall_timer()
+                        break
+                    if san_res.emit_text:
+                        enqueued = session.send_control_event(
+                            "llm.token",
+                            {"delta": san_res.emit_text, "index": token_index},
+                            turn_id=handoff.turn_id,
+                            response_id=response_id,
+                            generation_id=token.generation_id,
+                            fenced=True,
+                            cancel_token=token,
+                        )
+                        if not enqueued:
+                            _cancel_stall_timer()
+                            if self._is_active(session, token):
+                                stream_fallback_reason = "llm_downlink_backpressure"
+                            break
                         if ttft_ms is None:
                             ttft_ms = round((time.perf_counter() - stream_started) * 1000.0, 2)
-                        accumulated_parts.append(tail_res.emit_text)
+                        accumulated_parts.append(san_res.emit_text)
                         if token.history_context is not None:
-                            token.history_context.emitted_parts.append(tail_res.emit_text)
+                            token.history_context.emitted_parts.append(san_res.emit_text)
                         token_index += 1
                         if (
                             clause_buffer is not None
                             and clause_queue is not None
                             and tts_stopped_event is not None
                         ):
-                            for clause in clause_buffer.feed(tail_res.emit_text):
-                                await _put_clause_or_stop(
-                                    clause_queue,
-                                    clause,
-                                    tts_stopped_event=tts_stopped_event,
-                                    cancel_event=token.cancel_event,
-                                )
+                            if pending_stall_put is not None:
+                                await asyncio.gather(pending_stall_put, return_exceptions=True)
+                                pending_stall_put = None
+                            if not self._is_active(session, token):
+                                break
+                            ready_clauses = clause_buffer.feed(san_res.emit_text)
+                            if ready_clauses:
+                                # Disarm stall timer across suspended puts so clauses stay FIFO (M31-G2-H2).
+                                _cancel_stall_timer()
+                                for clause in ready_clauses:
+                                    await _put_clause_or_stop(
+                                        clause_queue,
+                                        clause,
+                                        tts_stopped_event=tts_stopped_event,
+                                        cancel_event=token.cancel_event,
+                                    )
+                            _arm_stall_timer_if_needed()
+            finally:
+                stream_finished = True
+                buffer_deadline = None
+                _cancel_stall_timer()
+
+        try:
+            provider_gen = active_llm_provider.stream_response(grounded_req, cancel_token=token)
+            stream_task = asyncio.create_task(_consume_llm_stream())
+            token.attach_task(stream_task)
+            try:
+                # Shield so raw handoff_task.cancel() wakes outer finally immediately for Gap G4
+                # synchronous TTS stop BEFORE stream_task.cancel() unwinds a slow provider_gen finally.
+                await asyncio.shield(stream_task)
+            except asyncio.CancelledError:
+                cur = asyncio.current_task()
+                if (cur is not None and cur.cancelling() > 0) or not token.is_cancelled:
+                    handoff_cancelled = True
+                    raise
+                # Only suppress when token.cancel() fired on an unattached direct caller (M31-G2-H1).
+
+            if stream_fallback_reason is None and self._is_active(session, token):
+                if pending_stall_put is not None:
+                    await asyncio.gather(pending_stall_put, return_exceptions=True)
+                    pending_stall_put = None
+                if self._is_active(session, token):
+                    tail_res = sanitizer.flush()
+                    if tail_res.tripped_reason is not None:
+                        stream_fallback_reason = tail_res.tripped_reason
+                    elif tail_res.emit_text:
+                        enqueued = session.send_control_event(
+                            "llm.token",
+                            {"delta": tail_res.emit_text, "index": token_index},
+                            turn_id=handoff.turn_id,
+                            response_id=response_id,
+                            generation_id=token.generation_id,
+                            fenced=True,
+                            cancel_token=token,
+                        )
+                        if not enqueued:
+                            if self._is_active(session, token):
+                                stream_fallback_reason = "llm_downlink_backpressure"
+                        else:
+                            if ttft_ms is None:
+                                ttft_ms = round((time.perf_counter() - stream_started) * 1000.0, 2)
+                            accumulated_parts.append(tail_res.emit_text)
+                            if token.history_context is not None:
+                                token.history_context.emitted_parts.append(tail_res.emit_text)
+                            token_index += 1
+                            if (
+                                clause_buffer is not None
+                                and clause_queue is not None
+                                and tts_stopped_event is not None
+                            ):
+                                for clause in clause_buffer.feed(tail_res.emit_text):
+                                    await _put_clause_or_stop(
+                                        clause_queue,
+                                        clause,
+                                        tts_stopped_event=tts_stopped_event,
+                                        cancel_event=token.cancel_event,
+                                    )
         except StreamingLLMError as exc:
             stream_fallback_reason = exc.code
             if llm_permit is not None and not token.is_cancelled:
@@ -1528,11 +1582,14 @@ class StreamingResponseCoordinator:
                 },
             )
         finally:
+            stream_finished = True
+            buffer_deadline = None
+            _cancel_stall_timer()
             if llm_permit is not None and (handoff_cancelled or not self._is_active(session, token)):
                 llm_permit.release()
             is_cancelled_exit = handoff_cancelled or not self._is_active(session, token)
             # Gap G4 / M25-M3: synchronously stop TTS token, signal sender stop, and cancel
-            # consumer task BEFORE awaiting next_chunk_task (provider_gen.__anext__) or
+            # consumer task BEFORE awaiting stream_task, pending_stall_put, or
             # provider_gen.aclose() so a slow SSE unwind/close can never delay TTS stop.
             if is_cancelled_exit:
                 if tts_stopped_event is not None:
@@ -1553,12 +1610,19 @@ class StreamingResponseCoordinator:
                         },
                     },
                 )
-            if next_chunk_task is not None and not next_chunk_task.done():
-                next_chunk_task.cancel()
-                await asyncio.gather(next_chunk_task, return_exceptions=True)
-            if cancel_wait_task is not None and not cancel_wait_task.done():
-                cancel_wait_task.cancel()
-                await asyncio.gather(cancel_wait_task, return_exceptions=True)
+            if stream_task is not None and not stream_task.done():
+                stream_task.cancel()
+            if (
+                pending_stall_put is not None
+                and not pending_stall_put.done()
+                and (is_cancelled_exit or stream_fallback_reason is not None)
+            ):
+                pending_stall_put.cancel()
+            if stream_task is not None:
+                await asyncio.gather(stream_task, return_exceptions=True)
+            if pending_stall_put is not None:
+                await asyncio.gather(pending_stall_put, return_exceptions=True)
+                pending_stall_put = None
             if provider_gen is not None:
                 try:
                     await provider_gen.aclose()

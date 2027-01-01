@@ -9,10 +9,49 @@ import inspect
 import logging
 import time
 from typing import Any, Optional
+import weakref
 
 from app.services.streaming.protocol import FLAG_EOS, BinaryAudioFrame, GenerationFence
 
 logger = logging.getLogger(__name__)
+
+_KWARG_ACCEPTANCE_CACHE: "weakref.WeakKeyDictionary[Any, dict[tuple[str, bool], bool]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return whether `fn` accepts keyword argument `kwarg` (weak-ref cached for functions/methods)."""
+    is_bound = inspect.ismethod(fn) and inspect.isfunction(fn.__func__)
+    target = fn.__func__ if is_bound else (fn if inspect.isfunction(fn) else None)
+    if target is not None:
+        cache_key = (kwarg, is_bound)
+        per_fn = _KWARG_ACCEPTANCE_CACHE.get(target)
+        if per_fn is not None and cache_key in per_fn:
+            return per_fn[cache_key]
+        try:
+            params = list(inspect.signature(target).parameters.values())
+            if is_bound:
+                params = params[1:]
+            result = any(
+                p.name == kwarg or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params
+            )
+        except (TypeError, ValueError):
+            result = False
+        if per_fn is None:
+            per_fn = {}
+            _KWARG_ACCEPTANCE_CACHE[target] = per_fn
+        per_fn[cache_key] = result
+        return result
+
+    try:
+        params_map = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params_map or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params_map.values()
+    )
 
 
 class StreamLifecycleState(str, Enum):
@@ -624,13 +663,7 @@ class ActiveStreamRegistry:
             return False
         cancel_fn = getattr(handle, "cancel_active_response", None)
         if callable(cancel_fn):
-            try:
-                params = inspect.signature(cancel_fn).parameters
-            except (TypeError, ValueError):
-                params = {}
-            accepts_wait_cleanup = "wait_cleanup" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
+            accepts_wait_cleanup = _callable_accepts_kwarg(cancel_fn, "wait_cleanup")
             if accepts_wait_cleanup:
                 result = cancel_fn(reason=reason, wait_cleanup=wait_cleanup)
             else:

@@ -11,7 +11,9 @@ Never downloads models at startup. Fails explicitly with `VADInitializationError
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import os
 from pathlib import Path
 import threading
 import time
@@ -31,6 +33,13 @@ from app.services.streaming.vad.framing import SUPPORTED_SAMPLE_RATES, window_sa
 SILERO_VAD_V6_3_SHA256 = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
 _REQUIRED_INPUT_NAMES = frozenset({"input", "state", "sr"})
 _STATE_SHAPE = (2, 1, 128)
+_INV_INT16_SCALE = np.float32(1.0 / 32768.0)
+_SR_ARRAYS: dict[int, np.ndarray] = {
+    16000: np.array(16000, dtype=np.int64),
+    8000: np.array(8000, dtype=np.int64),
+}
+for _arr in _SR_ARRAYS.values():
+    _arr.setflags(write=False)
 
 
 def _context_samples_for_rate(sample_rate: int) -> int:
@@ -142,9 +151,22 @@ class SileroONNXVADEngine(VADEngine):
         expected_sha256: Optional[str] = SILERO_VAD_V6_3_SHA256,
         intra_op_num_threads: int = 1,
         inter_op_num_threads: int = 1,
+        executor_max_workers: Optional[int] = None,
     ) -> None:
         if intra_op_num_threads < 1 or inter_op_num_threads < 1:
             raise ValueError("ONNX thread counts must be >= 1.")
+        if executor_max_workers is not None and (
+            isinstance(executor_max_workers, bool)
+            or not isinstance(executor_max_workers, int)
+            or executor_max_workers < 1
+        ):
+            raise ValueError("executor_max_workers must be an integer >= 1.")
+
+        resolved_workers = (
+            executor_max_workers
+            if executor_max_workers is not None
+            else max(1, min(2, (os.cpu_count() or 2) // 2))
+        )
 
         self._model_path = verify_model_file(model_path, expected_sha256=expected_sha256)
         self._expected_sha256 = expected_sha256
@@ -191,10 +213,20 @@ class SileroONNXVADEngine(VADEngine):
             )
 
         self._output_names = [outputs[0].name, outputs[1].name]
+        self._executor_max_workers = resolved_workers
+        # Instantiate worker pool strictly AFTER checksum, ORT load, and schema validation succeed.
+        self._executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=resolved_workers,
+            thread_name_prefix="silero-vad",
+        )
 
     @property
     def model_path(self) -> Path:
         return self._model_path
+
+    @property
+    def executor_max_workers(self) -> int:
+        return self._executor_max_workers
 
     def create_session_state(self) -> SileroVADSessionState:
         return SileroVADSessionState()
@@ -235,9 +267,11 @@ class SileroONNXVADEngine(VADEngine):
         started = time.perf_counter()
         try:
             pcm_i16 = np.frombuffer(pcm_window, dtype="<i2")
-            audio_f32 = np.clip(pcm_i16.astype(np.float32) / 32768.0, -1.0, 1.0).reshape(1, num_samples)
-            model_input = np.concatenate([ctx_in, audio_f32], axis=1)
-            sr_arr = np.array(sample_rate, dtype=np.int64)
+            model_input = np.empty((1, ctx_size + num_samples), dtype=np.float32)
+            model_input[:, :ctx_size] = ctx_in
+            model_input[0, ctx_size:] = pcm_i16
+            model_input[0, ctx_size:] *= _INV_INT16_SCALE
+            sr_arr = _SR_ARRAYS[sample_rate]
 
             ort_inputs: dict[str, Any] = {
                 "input": model_input,
@@ -287,7 +321,30 @@ class SileroONNXVADEngine(VADEngine):
                 "unsupported_sample_rate",
                 f"Silero VAD supports {SUPPORTED_SAMPLE_RATES}, got {sample_rate}.",
             )
-        return await asyncio.to_thread(self._run_sync, pcm_window, sample_rate, session_state)
+        executor = self._executor
+        if executor is None or self._session is None:
+            raise VADInferenceError("vad_engine_closed", "Silero VAD engine is closed.")
+
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(
+                executor, self._run_sync, pcm_window, sample_rate, session_state
+            )
+        except RuntimeError as exc:
+            if self._session is None or self._executor is None:
+                raise VADInferenceError("vad_engine_closed", "Silero VAD engine is closed.") from exc
+            raise
+        except asyncio.CancelledError as exc:
+            cur = asyncio.current_task()
+            if (self._session is None or self._executor is None) and (
+                cur is None or cur.cancelling() == 0
+            ):
+                raise VADInferenceError("vad_engine_closed", "Silero VAD engine is closed.") from exc
+            raise
 
     def close(self) -> None:
         self._session = None
+        executor = self._executor
+        self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
