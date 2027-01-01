@@ -23,6 +23,9 @@ _ABBREVIATIONS = frozenset(
 )
 _SENTENCE_TERMINATORS = frozenset({".", "?", "!", "।", "…", "\n"})
 _CLAUSE_DELIMITERS = frozenset({",", ";", ":", "—", "–"})
+_NEEDS_NORM_RE = re.compile(r"[\x00-\x1f\x7f*_`#]|  ")
+_SENTENCE_TERM_RE = re.compile(r"[.?!।…\n]")
+_CLAUSE_DELIM_RE = re.compile(r"[,;:—–]")
 
 
 def _is_combining_mark(ch: str) -> bool:
@@ -90,6 +93,18 @@ class SentenceClauseBuffer:
         )
 
     def _normalize_incremental(self, raw_delta: str) -> str:
+        if not raw_delta:
+            return ""
+        if self._awaiting_bullet_space is None and _NEEDS_NORM_RE.search(raw_delta) is None:
+            if not self._at_line_start:
+                if not (self._last_char_was_space and raw_delta[0] == " "):
+                    self._last_char_was_space = raw_delta[-1] == " "
+                    return raw_delta
+            elif raw_delta[0] not in (" ", "-", "•"):
+                self._at_line_start = False
+                self._last_char_was_space = raw_delta[-1] == " "
+                return raw_delta
+
         cleaned = _CONTROL_CHARS_RE.sub("", raw_delta)
         cleaned = _MARKDOWN_TOKENS_RE.sub("", cleaned)
         if not cleaned:
@@ -233,34 +248,38 @@ class SentenceClauseBuffer:
             return None
 
         # 1. Scan for sentence terminators first.
-        for idx, ch in enumerate(text):
-            if ch not in _SENTENCE_TERMINATORS:
-                continue
-            if ch == "." and self._is_non_splitting_period(text, idx, final=final):
-                continue
-            if ch == "\n":
-                stripped_len = len(text[:idx].strip())
-                if stripped_len >= self.min_sentence_chars or (final and stripped_len > 0):
-                    return idx + 1
-                continue
-            # Require at least min_sentence_chars before splitting on terminator.
-            stripped_len = len(text[: idx + 1].strip())
-            if stripped_len >= self.min_sentence_chars:
-                # Consume immediate closing quote/paren attached to sentence end.
-                split_end = idx + 1
-                while split_end < n and text[split_end] in ('"', "'", ")", "]"):
-                    split_end += 1
-                return split_end
+        if n >= self.min_sentence_chars or final:
+            for match in _SENTENCE_TERM_RE.finditer(text):
+                idx = match.start()
+                ch = match.group(0)
+                if idx + 1 < self.min_sentence_chars and not (final and ch == "\n"):
+                    continue
+                if ch == "." and self._is_non_splitting_period(text, idx, final=final):
+                    continue
+                if ch == "\n":
+                    stripped_len = len(text[:idx].strip())
+                    if stripped_len >= self.min_sentence_chars or (final and stripped_len > 0):
+                        return idx + 1
+                    continue
+                # Require at least min_sentence_chars before splitting on terminator.
+                stripped_len = len(text[: idx + 1].strip())
+                if stripped_len >= self.min_sentence_chars:
+                    # Consume immediate closing quote/paren attached to sentence end.
+                    split_end = idx + 1
+                    while split_end < n and text[split_end] in ('"', "'", ")", "]"):
+                        split_end += 1
+                    return split_end
 
         # 2. Scan for natural clause delimiters once active threshold is met.
         min_clause = self._active_clause_min_chars
-        for idx, ch in enumerate(text):
-            if ch not in _CLAUSE_DELIMITERS:
-                continue
-            if ch == "," and self._is_numeric_comma(text, idx, final=final):
-                continue
-            if len(text[: idx + 1].strip()) >= min_clause:
-                return idx + 1
+        if n >= min_clause:
+            for match in _CLAUSE_DELIM_RE.finditer(text, max(0, min_clause - 1)):
+                idx = match.start()
+                ch = match.group(0)
+                if ch == "," and self._is_numeric_comma(text, idx, final=final):
+                    continue
+                if len(text[: idx + 1].strip()) >= min_clause:
+                    return idx + 1
 
         # 3. Hard ceiling split at max_clause_chars (whitespace first, else grapheme-safe cut).
         if n >= self.max_clause_chars:

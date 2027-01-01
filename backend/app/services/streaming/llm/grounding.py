@@ -445,6 +445,12 @@ class VisibleTextDetector:
         if not cleaned:
             return False
 
+        if not self._in_think and not self._tag_holdback and "<" not in cleaned:
+            if cleaned.strip():
+                self.has_visible = True
+                return True
+            return False
+
         buf = self._tag_holdback + cleaned
         self._tag_holdback = ""
         visible_parts: list[str] = []
@@ -499,6 +505,9 @@ class StreamOutputSanitizer:
         self._think_chars_discarded = 0
         self._tag_holdback = ""
         self._accumulated_visible = ""
+        self._normalized_visible = ""
+        self._word_starts: list[int] = []
+        self._in_word = False
         self._tripped = False
 
         statuses: set[str] = set()
@@ -521,6 +530,17 @@ class StreamOutputSanitizer:
 
     def _strip_think_tags(self, chunk: str, *, final: bool = False) -> tuple[str, bool]:
         """Return `(visible_text, think_limit_exceeded)`."""
+        if not self._tag_holdback:
+            if not chunk:
+                return "", False
+            if "<" not in chunk:
+                if not self._in_think:
+                    return chunk, False
+                self._think_chars_discarded += len(chunk)
+                if self._think_chars_discarded > self._max_think_chars:
+                    return "", True
+                return "", False
+
         buf = self._tag_holdback + chunk
         self._tag_holdback = ""
         out_parts: list[str] = []
@@ -566,11 +586,29 @@ class StreamOutputSanitizer:
 
         return "".join(out_parts), False
 
-    def _check_mutation_claim(self) -> Optional[str]:
-        normalized = self._accumulated_visible.replace("\u2019", "'")
-        if _FIRST_PERSON_MUTATION_RE.search(normalized):
+    def _append_visible(self, visible: str) -> tuple[bool, int]:
+        """Append visible text, update word-start index, return `(has_non_ws, prev_word_count)`."""
+        prev_word_count = len(self._word_starts)
+        norm_delta = visible.replace("\u2019", "'") if "\u2019" in visible else visible
+        base = len(self._normalized_visible)
+        in_word = self._in_word
+        word_starts = self._word_starts
+        for idx, ch in enumerate(norm_delta):
+            if ch.isspace():
+                in_word = False
+            elif not in_word:
+                word_starts.append(base + idx)
+                in_word = True
+        self._in_word = in_word
+        self._accumulated_visible += visible
+        self._normalized_visible += norm_delta
+        return bool(norm_delta.strip()), prev_word_count
+
+    def _check_mutation_claim(self, *, scan_start: int = 0) -> Optional[str]:
+        normalized = self._normalized_visible
+        if _FIRST_PERSON_MUTATION_RE.search(normalized, scan_start):
             return "llm_guardrail_violation"
-        for match in _PASSIVE_MUTATION_RE.finditer(normalized):
+        for match in _PASSIVE_MUTATION_RE.finditer(normalized, scan_start):
             tense = match.group("tense").lower()
             adv = (match.group("adv") or "").lower()
             is_adv = (match.group("is_adv") or "").lower()
@@ -615,11 +653,14 @@ class StreamOutputSanitizer:
             self._tripped = True
             return SanitizerResult(emit_text="", tripped_reason="llm_guardrail_violation")
 
-        self._accumulated_visible += visible
-        violation = self._check_mutation_claim()
-        if violation is not None:
-            self._tripped = True
-            return SanitizerResult(emit_text="", tripped_reason=violation)
+        has_non_ws, prev_word_count = self._append_visible(visible)
+        if has_non_ws:
+            lookback_idx = max(0, prev_word_count - 8)
+            scan_start = self._word_starts[lookback_idx] if self._word_starts else 0
+            violation = self._check_mutation_claim(scan_start=scan_start)
+            if violation is not None:
+                self._tripped = True
+                return SanitizerResult(emit_text="", tripped_reason=violation)
 
         return SanitizerResult(emit_text=visible)
 
@@ -636,9 +677,12 @@ class StreamOutputSanitizer:
         if len(self._accumulated_visible) + len(tail) > self._max_output_chars:
             self._tripped = True
             return SanitizerResult(emit_text="", tripped_reason="llm_guardrail_violation")
-        self._accumulated_visible += tail
-        violation = self._check_mutation_claim()
-        if violation is not None:
-            self._tripped = True
-            return SanitizerResult(emit_text="", tripped_reason=violation)
+        has_non_ws, prev_word_count = self._append_visible(tail)
+        if has_non_ws:
+            lookback_idx = max(0, prev_word_count - 8)
+            scan_start = self._word_starts[lookback_idx] if self._word_starts else 0
+            violation = self._check_mutation_claim(scan_start=scan_start)
+            if violation is not None:
+                self._tripped = True
+                return SanitizerResult(emit_text="", tripped_reason=violation)
         return SanitizerResult(emit_text=tail)

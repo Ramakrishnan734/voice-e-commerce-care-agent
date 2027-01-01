@@ -110,7 +110,7 @@ class PCM16WindowFramer:
         if not isinstance(pcm_bytes, (bytes, bytearray, memoryview)):
             raise VADAudioError("invalid_audio_type", "PCM audio chunk must be bytes-like.")
 
-        raw = bytes(pcm_bytes)
+        raw = pcm_bytes if type(pcm_bytes) is bytes else bytes(pcm_bytes)
         if len(raw) > self._max_chunk_bytes:
             raise VADAudioError(
                 "oversized_audio_chunk",
@@ -135,8 +135,47 @@ class PCM16WindowFramer:
         win_samples = window_samples_for_rate(self._sample_rate)
         win_bytes = win_samples * BYTES_PER_SAMPLE
 
+        # Fast Path 1: exact single aligned window with empty carry (zero copy).
+        if not self._carry and len(raw) == win_bytes:
+            self._window_index += 1
+            return (
+                [
+                    PCM16Window(
+                        pcm_bytes=raw,
+                        sample_rate=self._sample_rate,
+                        num_samples=win_samples,
+                        duration_ms=WINDOW_DURATION_MS,
+                        frame_seq=frame_seq,
+                        window_index=self._window_index,
+                    )
+                ],
+                rate_changed,
+            )
+
+        # Fast Path 2: multi-window burst with empty carry — slice directly from raw.
+        if not self._carry and len(raw) > win_bytes:
+            windows: list[PCM16Window] = []
+            offset = 0
+            total = len(raw)
+            while offset + win_bytes <= total:
+                self._window_index += 1
+                windows.append(
+                    PCM16Window(
+                        pcm_bytes=raw[offset : offset + win_bytes],
+                        sample_rate=self._sample_rate,
+                        num_samples=win_samples,
+                        duration_ms=WINDOW_DURATION_MS,
+                        frame_seq=frame_seq,
+                        window_index=self._window_index,
+                    )
+                )
+                offset += win_bytes
+            if offset < total:
+                self._carry.extend(raw[offset:])
+            return windows, rate_changed
+
         self._carry.extend(raw)
-        windows: list[PCM16Window] = []
+        windows = []
         offset = 0
         total = len(self._carry)
         while offset + win_bytes <= total:
@@ -154,7 +193,9 @@ class PCM16WindowFramer:
             )
             offset += win_bytes
 
-        if offset > 0:
+        if offset == total:
+            self._carry.clear()
+        elif offset > 0:
             del self._carry[:offset]
 
         return windows, rate_changed

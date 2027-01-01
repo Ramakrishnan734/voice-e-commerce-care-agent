@@ -137,20 +137,23 @@ def _check_uint_range(name: str, value: Any, *, min_val: int, max_val: int, code
         )
 
 
-def pack_binary_frame(
+_HEADER_STRUCT = struct.Struct(HEADER_FORMAT)
+
+
+def validate_binary_frame_fields(
     *,
     frame_type: int,
     codec: int,
     generation_id: int,
     seq: int,
     ts_ms: int,
-    payload: bytes,
+    payload: bytes | bytearray | memoryview,
     flags: int = 0x00,
     version: int = PROTOCOL_VERSION,
     ext_header_negotiated: bool = False,
     max_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
-) -> bytes:
-    """Encode and strictly validate a v2.0 binary audio frame (16-byte BE header + payload)."""
+) -> int:
+    """Validate all v2.0 binary frame fields and payload invariants without copying."""
     _check_uint_range("version", version, min_val=0, max_val=MAX_UINT8, code="unsupported_version")
     _check_uint_range("frame_type", frame_type, min_val=0, max_val=MAX_UINT8, code="invalid_frame_type")
     _check_uint_range("codec", codec, min_val=0, max_val=MAX_UINT8, code="invalid_codec")
@@ -167,14 +170,75 @@ def pack_binary_frame(
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise ProtocolValidationError("invalid_payload", "Audio payload must be bytes-like.")
 
-    payload_bytes = bytes(payload)
-    raw = struct.pack(HEADER_FORMAT, version, frame_type, codec, flags, generation_id, seq, ts_ms) + payload_bytes
-    unpack_binary_frame(
-        raw,
+    payload_len = payload.nbytes if isinstance(payload, memoryview) else len(payload)
+    if version != PROTOCOL_VERSION:
+        raise ProtocolValidationError("unsupported_version", f"Unsupported version: {version:#x}.")
+    if frame_type not in VALID_FRAME_TYPES:
+        raise ProtocolValidationError("invalid_frame_type", f"Invalid frame_type: {frame_type:#x}.")
+    if codec not in VALID_CODECS:
+        raise ProtocolValidationError("invalid_codec", f"Invalid codec: {codec:#x}.")
+    if flags & RESERVED_FLAGS_MASK:
+        raise ProtocolValidationError("reserved_flags_set", f"Reserved flag bits set: {flags:#x}.")
+    if (flags & FLAG_EXT_HEADER) and not ext_header_negotiated:
+        raise ProtocolValidationError("unsupported_extension", "FLAG_EXT_HEADER not negotiated.")
+    if frame_type == FRAME_UPLINK and codec == CODEC_MP3:
+        raise ProtocolValidationError("unsupported_uplink_codec", "MP3 forbidden on uplink.")
+    if frame_type == FRAME_UPLINK and generation_id != 0:
+        raise ProtocolValidationError(
+            "invalid_uplink_generation", "Uplink generation_id must be 0."
+        )
+    if frame_type == FRAME_DOWNLINK and generation_id == 0:
+        raise ProtocolValidationError(
+            "invalid_downlink_generation", "Downlink generation_id must be >= 1."
+        )
+    if seq == 0:
+        raise ProtocolValidationError("invalid_sequence", "Sequence number must be >= 1.")
+    if payload_len > max_payload_bytes:
+        raise ProtocolValidationError(
+            "payload_too_large",
+            f"Payload {payload_len} exceeds {max_payload_bytes} bytes.",
+        )
+    if payload_len == 0 and not (flags & FLAG_EOS):
+        raise ProtocolValidationError("empty_audio_payload", "Empty payload requires FLAG_EOS.")
+    if codec in PCM16_CODECS and payload_len % 2 != 0:
+        raise ProtocolValidationError(
+            "misaligned_pcm_payload",
+            f"PCM16 payload byte length {payload_len} is odd.",
+        )
+    return payload_len
+
+
+def pack_binary_frame(
+    *,
+    frame_type: int,
+    codec: int,
+    generation_id: int,
+    seq: int,
+    ts_ms: int,
+    payload: bytes,
+    flags: int = 0x00,
+    version: int = PROTOCOL_VERSION,
+    ext_header_negotiated: bool = False,
+    max_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
+) -> bytes:
+    """Encode and strictly validate a v2.0 binary audio frame (16-byte BE header + payload)."""
+    validate_binary_frame_fields(
+        frame_type=frame_type,
+        codec=codec,
+        generation_id=generation_id,
+        seq=seq,
+        ts_ms=ts_ms,
+        payload=payload,
+        flags=flags,
+        version=version,
         ext_header_negotiated=ext_header_negotiated,
         max_payload_bytes=max_payload_bytes,
     )
-    return raw
+    payload_bytes = payload if type(payload) is bytes else bytes(payload)
+    return (
+        _HEADER_STRUCT.pack(version, frame_type, codec, flags, generation_id, seq, ts_ms)
+        + payload_bytes
+    )
 
 
 def unpack_binary_frame(
@@ -187,11 +251,12 @@ def unpack_binary_frame(
     if not isinstance(raw, (bytes, bytearray, memoryview)):
         raise ProtocolValidationError("invalid_frame", "Binary frame must be bytes-like.")
 
-    if len(raw) < HEADER_SIZE:
-        raise ProtocolValidationError("truncated_frame", f"Frame length {len(raw)} < {HEADER_SIZE}.")
+    raw_len = raw.nbytes if isinstance(raw, memoryview) else len(raw)
+    if raw_len < HEADER_SIZE:
+        raise ProtocolValidationError("truncated_frame", f"Frame length {raw_len} < {HEADER_SIZE}.")
 
-    version, frame_type, codec, flags, generation_id, seq, ts_ms = struct.unpack_from(
-        HEADER_FORMAT, raw, 0
+    version, frame_type, codec, flags, generation_id, seq, ts_ms = _HEADER_STRUCT.unpack_from(
+        raw, 0
     )
     if version != PROTOCOL_VERSION:
         raise ProtocolValidationError("unsupported_version", f"Unsupported version: {version:#x}.")
@@ -216,20 +281,21 @@ def unpack_binary_frame(
     if seq == 0:
         raise ProtocolValidationError("invalid_sequence", "Sequence number must be >= 1.")
 
-    payload = bytes(raw[HEADER_SIZE:])
-    if len(payload) > max_payload_bytes:
+    payload_len = raw_len - HEADER_SIZE
+    if payload_len > max_payload_bytes:
         raise ProtocolValidationError(
             "payload_too_large",
-            f"Payload {len(payload)} exceeds {max_payload_bytes} bytes.",
+            f"Payload {payload_len} exceeds {max_payload_bytes} bytes.",
         )
-    if len(payload) == 0 and not (flags & FLAG_EOS):
+    if payload_len == 0 and not (flags & FLAG_EOS):
         raise ProtocolValidationError("empty_audio_payload", "Empty payload requires FLAG_EOS.")
-    if codec in PCM16_CODECS and len(payload) % 2 != 0:
+    if codec in PCM16_CODECS and payload_len % 2 != 0:
         raise ProtocolValidationError(
             "misaligned_pcm_payload",
-            f"PCM16 payload byte length {len(payload)} is odd.",
+            f"PCM16 payload byte length {payload_len} is odd.",
         )
 
+    payload = raw[HEADER_SIZE:] if type(raw) is bytes else bytes(raw[HEADER_SIZE:])
     return BinaryAudioFrame(
         version=version,
         frame_type=frame_type,
@@ -286,24 +352,11 @@ class GenerationFence:
         return generation_id == self._active and self._active >= 1
 
 
-def validate_json_envelope(
-    raw_text: str,
-    *,
-    max_bytes: int = MAX_JSON_MESSAGE_BYTES,
-) -> dict[str, Any]:
-    """Validate common v2.0 JSON control message envelope."""
-    if not isinstance(raw_text, str):
-        raise ProtocolValidationError("invalid_json", "JSON control message must be text.")
-    encoded = raw_text.encode("utf-8")
-    if len(encoded) > max_bytes:
-        raise ProtocolValidationError(
-            "json_too_large", f"JSON message {len(encoded)} exceeds {max_bytes} bytes."
-        )
-    try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise ProtocolValidationError("invalid_json", f"Malformed JSON: {exc}") from exc
+def _utf8_byte_len(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
+
+def _validate_envelope_dict(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ProtocolValidationError("invalid_envelope", "Envelope must be a JSON object.")
     for field in _REQUIRED_JSON_FIELDS:
@@ -336,6 +389,27 @@ def validate_json_envelope(
     return data
 
 
+def validate_json_envelope(
+    raw_text: str,
+    *,
+    max_bytes: int = MAX_JSON_MESSAGE_BYTES,
+) -> dict[str, Any]:
+    """Validate common v2.0 JSON control message envelope."""
+    if not isinstance(raw_text, str):
+        raise ProtocolValidationError("invalid_json", "JSON control message must be text.")
+    byte_len = _utf8_byte_len(raw_text)
+    if byte_len > max_bytes:
+        raise ProtocolValidationError(
+            "json_too_large", f"JSON message {byte_len} exceeds {max_bytes} bytes."
+        )
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ProtocolValidationError("invalid_json", f"Malformed JSON: {exc}") from exc
+
+    return _validate_envelope_dict(data)
+
+
 def build_json_envelope(
     *,
     event_type: str,
@@ -361,7 +435,12 @@ def build_json_envelope(
         "payload": payload,
     }
     raw = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
-    validate_json_envelope(raw, max_bytes=max_bytes)
+    byte_len = _utf8_byte_len(raw)
+    if byte_len > max_bytes:
+        raise ProtocolValidationError(
+            "json_too_large", f"JSON message {byte_len} exceeds {max_bytes} bytes."
+        )
+    _validate_envelope_dict(envelope)
     return raw
 
 

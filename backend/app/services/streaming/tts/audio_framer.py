@@ -92,35 +92,69 @@ class PCM16AudioFramer:
             return []
 
         if self.codec == CODEC_MP3:
+            is_exact_bytes = type(audio_bytes) is bytes
             out: list[FramedAudioChunk] = []
             offset = 0
             total = len(audio_bytes)
             while offset < total:
-                piece = audio_bytes[offset : offset + self._max_payload_bytes]
+                raw_piece = audio_bytes[offset : offset + self._max_payload_bytes]
+                piece = raw_piece if is_exact_bytes else bytes(raw_piece)
                 out.append(self._make_chunk(piece))
                 offset += len(piece)
             return out
 
-        data = self._carry + audio_bytes if self._carry else audio_bytes
-        self._carry = b""
+        if self._carry:
+            data = self._carry + (
+                bytes(audio_bytes) if isinstance(audio_bytes, memoryview) else audio_bytes
+            )
+            self._carry = b""
+        else:
+            data = audio_bytes
+
         if len(data) % 2 != 0:
-            self._carry = data[-1:]
+            self._carry = data[-1:] if type(data) is bytes else bytes(data[-1:])
             data = data[:-1]
-        if data:
-            self._buffer.extend(data)
 
         out = []
+        if not self._buffer and data:
+            is_exact_bytes = type(data) is bytes
+            offset = 0
+            total = len(data)
+            while True:
+                target = (
+                    self._first_chunk_bytes
+                    if self.chunks_emitted == 0
+                    else self._steady_chunk_bytes
+                )
+                if total - offset < target:
+                    break
+                raw_piece = data[offset : offset + target]
+                piece = raw_piece if is_exact_bytes else bytes(raw_piece)
+                out.append(self._make_chunk(piece))
+                offset += target
+            if offset < total:
+                self._buffer.extend(data[offset:])
+            return out
+
+        if data:
+            self._buffer.extend(data)
+        offset = 0
+        total = len(self._buffer)
         while True:
             target = (
                 self._first_chunk_bytes
                 if self.chunks_emitted == 0
                 else self._steady_chunk_bytes
             )
-            if len(self._buffer) < target:
+            if total - offset < target:
                 break
-            piece = bytes(self._buffer[:target])
-            del self._buffer[:target]
+            piece = bytes(self._buffer[offset : offset + target])
             out.append(self._make_chunk(piece))
+            offset += target
+        if offset == total:
+            self._buffer.clear()
+        elif offset > 0:
+            del self._buffer[:offset]
         return out
 
     def flush_final(self) -> list[FramedAudioChunk]:
@@ -137,12 +171,18 @@ class PCM16AudioFramer:
                     },
                 )
                 self._carry = b""
-            while self._buffer:
-                take = min(len(self._buffer), self._max_payload_bytes)
+            offset = 0
+            total = len(self._buffer)
+            while offset < total:
+                take = min(total - offset, self._max_payload_bytes)
                 take -= take % 2
                 if take < 2:
                     break
-                piece = bytes(self._buffer[:take])
-                del self._buffer[:take]
+                piece = bytes(self._buffer[offset : offset + take])
                 out.append(self._make_chunk(piece))
+                offset += take
+            if offset == total:
+                self._buffer.clear()
+            elif offset > 0:
+                del self._buffer[:offset]
         return out

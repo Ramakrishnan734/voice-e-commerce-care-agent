@@ -44,6 +44,7 @@ from app.services.streaming.protocol import (
     build_json_envelope,
     pack_binary_frame,
     unpack_binary_frame,
+    validate_binary_frame_fields,
     validate_json_envelope,
 )
 from app.services.streaming.llm.router import (
@@ -1303,7 +1304,7 @@ class StreamingSession:
         and timeouts never introduce phantom sequence gaps (`M24-M4`).
         """
         # Validate header fields, payload bounds, and PCM alignment BEFORE waiting.
-        pack_binary_frame(
+        validate_binary_frame_fields(
             frame_type=0x02,
             codec=codec,
             generation_id=generation_id,
@@ -1313,6 +1314,9 @@ class StreamingSession:
             flags=flags,
             max_payload_bytes=self.max_binary_payload_bytes,
         )
+        # Snapshot immutable bytes pre-wait so caller mutation of bytearray/memoryview
+        # cannot invalidate the frame after `_next_audio_seq()` is allocated (M31-G2-L2).
+        payload_bytes = payload if type(payload) is bytes else bytes(payload)
         wait_timeout = (
             self._tts_backpressure_timeout_seconds
             if timeout_seconds is None
@@ -1366,7 +1370,7 @@ class StreamingSession:
             generation_id=generation_id,
             seq=self._next_audio_seq(),
             ts_ms=self.relative_ts_ms(),
-            payload=payload,
+            payload=payload_bytes,
             flags=flags,
             max_payload_bytes=self.max_binary_payload_bytes,
         )
