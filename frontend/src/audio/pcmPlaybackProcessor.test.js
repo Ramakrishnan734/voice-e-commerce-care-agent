@@ -436,4 +436,138 @@ describe("PCMPlaybackEngine", () => {
     });
     expect(events.filter((e) => e.type === "flushed")).toHaveLength(1);
   });
+
+  it("M32-CONC-04 / M26-PR-L1: fenceOnly clearing stale PLAYING and BUFFERING generations resets full state without flushed event", () => {
+    // 1. Stale PLAYING generation
+    const { engine: playingEngine, events: playingEvents } = makeEngine();
+    playingEngine.handleMessage({ type: "reset", connectionEpoch: 1, initialGenerationId: 0 });
+    pushSamples(playingEngine, {
+      pushSeq: 1,
+      generationId: 1,
+      samples: new Float32Array(1200).fill(0.4),
+    });
+    playingEngine.handleMessage({ type: "eos", connectionEpoch: 1, generationId: 1 });
+    playingEngine.process(makeStereoOutputs(128), 0.01);
+    expect(playingEngine.state).toBe("PLAYING");
+    expect(playingEngine.activeGenerationId).toBe(1);
+    expect(playingEngine.firstAudioPosted).toBe(true);
+    expect(playingEngine.currentGenRenderedSamples).toBeGreaterThan(0);
+    expect(playingEngine.eosReceived).toBe(true);
+
+    playingEngine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      minAcceptedGenerationId: 2,
+      cancelledGenerationId: 1,
+      immediate: false,
+      fenceOnly: true,
+    });
+    expect(playingEngine.state).toBe("IDLE");
+    expect(playingEngine.activeGenerationId).toBe(0);
+    expect(playingEngine.currentGenRenderedSamples).toBe(0);
+    expect(playingEngine.eosReceived).toBe(false);
+    expect(playingEngine.lastOutputSample).toBe(0);
+    expect(playingEngine.firstAudioPosted).toBe(false);
+    expect(playingEngine.pendingFlushMeta).toBeNull();
+    expect(playingEngine.rampStartSample).toBe(0);
+    expect(playingEngine.remainingRampSamples).toBe(0);
+    expect(playingEvents.filter((e) => e.type === "flushed")).toHaveLength(0);
+
+    // 2. Stale BUFFERING generation
+    const { engine: bufferingEngine, events: bufferingEvents } = makeEngine();
+    bufferingEngine.handleMessage({ type: "reset", connectionEpoch: 1, initialGenerationId: 0 });
+    pushSamples(bufferingEngine, {
+      pushSeq: 1,
+      generationId: 2,
+      samples: new Float32Array(64).fill(0.25),
+    });
+    expect(bufferingEngine.state).toBe("BUFFERING");
+    expect(bufferingEngine.activeGenerationId).toBe(2);
+
+    bufferingEngine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      minAcceptedGenerationId: 3,
+      cancelledGenerationId: 2,
+      immediate: false,
+      fenceOnly: true,
+    });
+    expect(bufferingEngine.state).toBe("IDLE");
+    expect(bufferingEngine.activeGenerationId).toBe(0);
+    expect(bufferingEngine.currentGenRenderedSamples).toBe(0);
+    expect(bufferingEngine.eosReceived).toBe(false);
+    expect(bufferingEngine.lastOutputSample).toBe(0);
+    expect(bufferingEngine.firstAudioPosted).toBe(false);
+    expect(bufferingEngine.pendingFlushMeta).toBeNull();
+    expect(bufferingEngine.rampStartSample).toBe(0);
+    expect(bufferingEngine.remainingRampSamples).toBe(0);
+    expect(bufferingEvents.filter((e) => e.type === "flushed")).toHaveLength(0);
+
+    // 3. M32-G2-H1 / M32-G3-M1: Gen 1 RAMPING_DOWN + stale Gen 2 push + fenceOnly(min=3)
+    const { engine: rampEngine, events: rampEvents } = makeEngine();
+    rampEngine.handleMessage({ type: "reset", connectionEpoch: 1, initialGenerationId: 0 });
+    pushSamples(rampEngine, {
+      pushSeq: 1,
+      generationId: 1,
+      samples: new Float32Array(1200).fill(0.4),
+    });
+    rampEngine.process(makeStereoOutputs(128), 0.01);
+    expect(rampEngine.state).toBe("PLAYING");
+    rampEngine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      minAcceptedGenerationId: 2,
+      cancelledGenerationId: 1,
+      immediate: false,
+    });
+    expect(rampEngine.state).toBe("RAMPING_DOWN");
+    expect(rampEngine.rampStartSample).toBeGreaterThan(0);
+    expect(rampEngine.remainingRampSamples).toBeGreaterThan(0);
+    expect(rampEngine.pendingFlushMeta).not.toBeNull();
+
+    // Push stale Gen 2 audio while Gen 1 is ramping down
+    pushSamples(rampEngine, {
+      pushSeq: 2,
+      generationId: 2,
+      samples: new Float32Array(128).fill(0.3),
+    });
+    expect(rampEngine.activeGenerationId).toBe(2);
+
+    // fenceOnly advancing fence to 3 evicts Gen 2 ring but lets Gen 1 ramp-down finish smoothly
+    rampEngine.handleMessage({
+      type: "flush",
+      connectionEpoch: 1,
+      minAcceptedGenerationId: 3,
+      cancelledGenerationId: 2,
+      immediate: false,
+      fenceOnly: true,
+    });
+    expect(rampEngine.activeGenerationId).toBe(0);
+    expect(rampEngine.bufferedSamples).toBe(0);
+    expect(rampEngine.minAcceptedGenerationId).toBe(3);
+    expect(rampEngine.state).toBe("RAMPING_DOWN");
+    expect(rampEngine.pendingFlushMeta).not.toBeNull();
+
+    // Finish Gen 1 ramp-down -> IDLE, real ramp fields zeroed, exactly 1 flushed event
+    for (let i = 0; i < 4; i += 1) {
+      rampEngine.process(makeStereoOutputs(128), 0.02 + i * 0.003);
+    }
+    expect(rampEngine.state).toBe("IDLE");
+    expect(rampEngine.rampStartSample).toBe(0);
+    expect(rampEngine.remainingRampSamples).toBe(0);
+    expect(rampEngine.pendingFlushMeta).toBeNull();
+    expect(rampEvents.filter((e) => e.type === "flushed")).toHaveLength(1);
+
+    // Subsequent accepted Gen 3 plays cleanly
+    pushSamples(rampEngine, {
+      pushSeq: 3,
+      generationId: 3,
+      samples: new Float32Array(1200).fill(0.5),
+    });
+    const out3 = makeStereoOutputs(128);
+    rampEngine.process(out3, 0.05);
+    expect(rampEngine.state).toBe("PLAYING");
+    expect(rampEngine.activeGenerationId).toBe(3);
+    expect(out3[0][0][0]).toBeCloseTo(0.5, 5);
+  });
 });

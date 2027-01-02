@@ -1402,4 +1402,451 @@ describe("M26 Tier 2 simulated streaming integration", () => {
     wsL7.serverBinary({ codec: CODEC_MP3, generationId: 1, seq: 1, payload: new Uint8Array([0xff, 0xfb]) });
     expect(hL7.controller.player.getDiagnostics().staleDroppedChunks).toBe(1);
   });
+
+  it("M32-CONC-05 / M26-PR-L2: fatal WS close 4004 bumps callToken, aborts in-flight REST OTP request, and ignores late audio", async () => {
+    const h = makeHarness();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    const ws = h.sockets[0];
+    ws.serverOpen();
+    ws.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+
+    let capturedSignal = null;
+    let resolveVerify = null;
+    h.api.verifyOtp.mockImplementationOnce((_sid, _otp, _onState, { signal }) => {
+      capturedSignal = signal;
+      return new Promise((resolve) => {
+        resolveVerify = resolve;
+      });
+    });
+
+    const playSpy = vi.spyOn(h.controller.player, "playBase64Audio");
+    const verifyPromise = h.controller.verifyOtp("123456");
+    await flushMicrotasks();
+    const tokenDuringOtp = h.controller.callToken;
+    expect(capturedSignal).not.toBeNull();
+    expect(capturedSignal.aborted).toBe(false);
+
+    // Fatal close 4004 arrives while REST OTP POST is in flight.
+    ws.serverClose(4004);
+    expect(h.controller.callToken).toBeGreaterThan(tokenDuringOtp);
+    expect(capturedSignal.aborted).toBe(true);
+    expect(h.controller.state.uiState).toBe("error");
+    expect(h.controller.state.sessionId).toBeNull();
+
+    // Late REST resolution with audio_base64 must be ignored completely.
+    resolveVerify({
+      status: "success",
+      session_ended: false,
+      response_text: "Stale OTP response",
+      tts_fallback: false,
+      audio_base64: btoa("stale-otp-audio"),
+      structured_data: {},
+    });
+    await verifyPromise;
+    await flushMicrotasks();
+
+    expect(playSpy).not.toHaveBeenCalled();
+    expect(h.controller.state.uiState).toBe("error");
+    expect(h.controller.state.sessionId).toBeNull();
+  });
+
+  it("M32-CONC-06 / M26-PR-L3: stale cross-call toggleMic resolutions cannot mutate replacement call or clear its lock", async () => {
+    // Part A: deferred startCapture() crossing Call 1 -> Call 2 boundary
+    const h = makeHarness();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    const ws1 = h.sockets[0];
+    ws1.serverOpen();
+    ws1.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+
+    let resolveStart1 = null;
+    let resolveStart2 = null;
+    const startSpy = vi
+      .spyOn(h.controller.player, "startCapture")
+      .mockImplementationOnce(() => new Promise((r) => { resolveStart1 = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveStart2 = r; }));
+    const stopSpy = vi.spyOn(h.controller.player, "stopCapture");
+
+    const toggle1 = h.controller.toggleMic();
+    expect(h.controller.micTogglePending).toBe(true);
+
+    // End Call 1 and start Call 2 while Call 1's startCapture is still deferred.
+    await h.controller.endCall();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    const ws2 = h.sockets[1];
+    ws2.serverOpen();
+    ws2.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+
+    // Start Call 2's toggleMic so Call 2 owns micTogglePending lock.
+    const toggle2 = h.controller.toggleMic();
+    expect(h.controller.micTogglePending).toBe(true);
+
+    // Now Call 1's deferred startCapture resolves -> must be a complete no-op on Call 2.
+    stopSpy.mockClear();
+    resolveStart1(true);
+    expect(await toggle1).toBe(false);
+    expect(h.controller.state.isMicActive).toBe(false);
+    expect(h.controller.micTogglePending).toBe(true);
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    // Call 2's startCapture finishes normally.
+    resolveStart2(true);
+    expect(await toggle2).toBe(true);
+    expect(h.controller.state.isMicActive).toBe(true);
+    expect(h.controller.micTogglePending).toBe(false);
+
+    // Part B: deferred flushCaptureAndWait() crossing Call 2 -> Call 3 boundary
+    let resolveFlush2 = null;
+    vi.spyOn(h.controller.player, "flushCaptureAndWait").mockImplementationOnce(
+      () => new Promise((r) => { resolveFlush2 = r; })
+    );
+    const toggle2Stop = h.controller.toggleMic();
+    expect(h.controller.micTogglePending).toBe(true);
+
+    await h.controller.endCall();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    const ws3 = h.sockets[2];
+    ws3.serverOpen();
+    ws3.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+
+    let resolveStart3 = null;
+    startSpy.mockImplementationOnce(() => new Promise((r) => { resolveStart3 = r; }));
+    const toggle3 = h.controller.toggleMic();
+    expect(h.controller.micTogglePending).toBe(true);
+
+    // Call 2's stale flush resolves -> must NOT send audio.input.end on ws3 or clear Call 3 lock.
+    const sendEndSpy = vi.spyOn(h.controller.wsClient, "sendAudioInputEnd");
+    resolveFlush2(true);
+    expect(await toggle2Stop).toBe(false);
+    expect(sendEndSpy).not.toHaveBeenCalled();
+    expect(h.controller.micTogglePending).toBe(true);
+
+    resolveStart3(true);
+    expect(await toggle3).toBe(true);
+    expect(h.controller.state.isMicActive).toBe(true);
+    expect(h.controller.micTogglePending).toBe(false);
+  });
+
+  it("M32-G2-M2 / M32-G3-M4: _finishGoodbyeDrain aborts OTP, fatal close during playBase64Audio halts L796, and 404 clears goodbyeTimer", async () => {
+    // A: _finishGoodbyeDrain() bumps callToken/_micToggleSeq and aborts in-flight OTP request
+    const hA = makeHarness();
+    await hA.controller.startCall();
+    await flushMicrotasks();
+    const wsA = hA.sockets[0];
+    wsA.serverOpen();
+    wsA.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    let sigA = null;
+    hA.api.verifyOtp.mockImplementationOnce((_sid, _otp, _onState, { signal }) => {
+      sigA = signal;
+      return new Promise((_res, rej) => {
+        signal.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          rej(err);
+        }, { once: true });
+      });
+    });
+    const pA = hA.controller.verifyOtp("123456");
+    await flushMicrotasks();
+    const tokA = hA.controller.callToken;
+    const seqA = hA.controller._micToggleSeq;
+    hA.controller._finishGoodbyeDrain();
+    expect(hA.controller.callToken).toBeGreaterThan(tokA);
+    expect(hA.controller._micToggleSeq).toBeGreaterThan(seqA);
+    expect(sigA.aborted).toBe(true);
+    expect(hA.controller.state.uiState).toBe("ended");
+    await pA;
+
+    // B: fatal WS close occurring WHILE playBase64Audio is awaiting hits L796 guard
+    const hB = makeHarness();
+    await hB.controller.startCall();
+    await flushMicrotasks();
+    const wsB = hB.sockets[0];
+    wsB.serverOpen();
+    wsB.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    let resolvePlayB = null;
+    vi.spyOn(hB.controller.player, "playBase64Audio").mockImplementationOnce(
+      () => new Promise((r) => { resolvePlayB = r; })
+    );
+    const recStartedSpy = vi.spyOn(hB.controller.latencyTracker, "recordOtpAudioPlayStarted");
+    hB.api.verifyOtp.mockResolvedValueOnce({
+      status: "success",
+      session_ended: false,
+      response_text: "Verified",
+      tts_fallback: false,
+      audio_base64: btoa("audio"),
+      structured_data: {},
+    });
+    const pB = hB.controller.verifyOtp("123456");
+    await flushMicrotasks(6);
+    expect(resolvePlayB).not.toBeNull();
+    wsB.serverClose(4004);
+    resolvePlayB(true);
+    await pB;
+    expect(recStartedSpy).not.toHaveBeenCalled();
+    expect(hB.controller.state.uiState).toBe("error");
+    expect(hB.controller.state.sessionId).toBeNull();
+
+    // C: HTTP 404 during OTP submit clears goodbyeTimer so advancing GOODBYE_DRAIN_FALLBACK_MS stays error
+    const hC = makeHarness();
+    await hC.controller.startCall();
+    await flushMicrotasks();
+    const wsC = hC.sockets[0];
+    wsC.serverOpen();
+    wsC.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    let rejectVerifyC = null;
+    hC.api.verifyOtp.mockImplementationOnce(
+      () => new Promise((_res, rej) => { rejectVerifyC = rej; })
+    );
+    const pC = hC.controller.verifyOtp("123456");
+    await flushMicrotasks();
+    hC.controller.drainingForClose = true;
+    hC.controller.hasActiveAudioForGen.add(1);
+    wsC.serverJson("session.ended", { reason: "goodbye" });
+    expect(hC.controller.pendingSessionEndedClose).toBe(true);
+    expect(hC.controller.goodbyeTimer).not.toBeNull();
+    const err404 = new Error("Session expired");
+    err404.status = 404;
+    rejectVerifyC(err404);
+    await pC;
+    await flushMicrotasks();
+    expect(hC.controller.state.uiState).toBe("error");
+    expect(hC.controller.pendingSessionEndedClose).toBe(false);
+    expect(hC.controller.drainingForClose).toBe(false);
+    expect(hC.controller.goodbyeTimer).toBeNull();
+    hC.timers.advance(GOODBYE_DRAIN_FALLBACK_MS + 1000);
+    expect(hC.controller.state.uiState).toBe("error");
+
+    // D: drainingForClose blocks new _submitOtpAction calls
+    const hD = makeHarness();
+    await hD.controller.startCall();
+    await flushMicrotasks();
+    hD.sockets[0].serverOpen();
+    hD.sockets[0].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    hD.controller.drainingForClose = true;
+    hD.api.verifyOtp.mockClear();
+    await hD.controller.verifyOtp("123456");
+    expect(hD.api.verifyOtp).not.toHaveBeenCalled();
+  });
+
+  it("M32-G2-M3 / M32-G3-M4: captureInitPromise cleared on dispose isolates Call 2 and same-call double-click preserves lock", async () => {
+    const h = makeHarness();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    h.sockets[0].serverOpen();
+    h.sockets[0].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+
+    let resolveGum1 = null;
+    let rejectGum1b = null;
+    const orphanTrackStop = vi.fn();
+    const gumSpy = vi
+      .spyOn(h.controller.player.mediaDevices, "getUserMedia")
+      .mockImplementationOnce(() => new Promise((r) => { resolveGum1 = r; }))
+      .mockImplementationOnce(async () => {
+        const track = { onended: null, stop: vi.fn() };
+        return { getTracks: () => [track], getAudioTracks: () => [track] };
+      })
+      .mockImplementationOnce(() => new Promise((_res, rej) => { rejectGum1b = rej; }))
+      .mockImplementationOnce(async () => {
+        const track = { onended: null, stop: vi.fn() };
+        return { getTracks: () => [track], getAudioTracks: () => [track] };
+      });
+    const audioErrSpy = vi.spyOn(h.controller.player, "onAudioError");
+
+    // Start Call 1 mic capture (hangs in getUserMedia) + same-call rapid double-click
+    const t1 = h.controller.toggleMic();
+    const seqAfterFirstClick = h.controller._micToggleSeq;
+    expect(h.controller.micTogglePending).toBe(true);
+    expect(await h.controller.toggleMic()).toBe(false);
+    expect(h.controller._micToggleSeq).toBe(seqAfterFirstClick);
+    expect(h.controller.micTogglePending).toBe(true);
+
+    // End Call 1 and immediately start Call 2 while Call 1 getUserMedia is still unresolved
+    await h.controller.endCall();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    h.sockets[1].serverOpen();
+    h.sockets[1].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+
+    // Call 2 gets its own fresh getUserMedia() and succeeds
+    expect(await h.controller.toggleMic()).toBe(true);
+    expect(gumSpy).toHaveBeenCalledTimes(2);
+    expect(h.controller.state.isMicActive).toBe(true);
+
+    // Late Call 1 resolution stops orphaned track without touching Call 2
+    resolveGum1({ getTracks: () => [{ onended: null, stop: orphanTrackStop }], getAudioTracks: () => [] });
+    await t1;
+    await flushMicrotasks();
+    expect(orphanTrackStop).toHaveBeenCalledTimes(1);
+    expect(h.controller.state.isMicActive).toBe(true);
+
+    // Repeat with late NotAllowedError rejection across Call 2 -> Call 3 boundary
+    await h.controller.endCall();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    h.sockets[2].serverOpen();
+    h.sockets[2].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    const t2 = h.controller.toggleMic();
+    await h.controller.endCall();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    h.sockets[3].serverOpen();
+    h.sockets[3].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    expect(await h.controller.toggleMic()).toBe(true);
+    const denied = new Error("Permission denied");
+    denied.name = "NotAllowedError";
+    rejectGum1b(denied);
+    await t2;
+    await flushMicrotasks();
+    expect(audioErrSpy).not.toHaveBeenCalled();
+    expect(h.controller.state.isMicActive).toBe(true);
+  });
+
+  it("M32-G2R2-M1 / M32-G3R2-L4: playbackInitPromise cleared on dispose and overlapping Call 1 settlements preserve Call 2 promises", async () => {
+    const h = makeHarness();
+    const player = h.controller.player;
+    await h.controller.startCall();
+    await flushMicrotasks();
+
+    // Defer addModule for Call 1, Call 2, Call 3
+    let resolveAdd1 = null;
+    let resolveAdd2 = null;
+    let rejectAdd3 = null;
+    let resolveAdd4 = null;
+    let addCalls = 0;
+    const origCtxCtor = player.AudioContextCtor;
+    player.AudioContextCtor = function WrappedCtx() {
+      const ctx = new origCtxCtor();
+      ctx.audioWorklet.addModule = () => {
+        addCalls += 1;
+        if (addCalls === 1) return new Promise((r) => { resolveAdd1 = r; });
+        if (addCalls === 2) return new Promise((r) => { resolveAdd2 = r; });
+        if (addCalls === 3) return new Promise((_r, rej) => { rejectAdd3 = rej; });
+        if (addCalls === 4) return new Promise((r) => { resolveAdd4 = r; });
+        return Promise.resolve();
+      };
+      return ctx;
+    };
+
+    const errSpy = vi.spyOn(player, "onAudioError");
+    player.dispose();
+    player.resetForNewCall();
+    const p1 = player.initPlayback();
+    expect(player.playbackInitPromise).not.toBeNull();
+    await flushMicrotasks();
+    player.dispose();
+    expect(player.playbackInitPromise).toBeNull();
+
+    player.resetForNewCall();
+    const p2 = player.initPlayback();
+    const activeP2 = player.playbackInitPromise;
+    expect(activeP2).not.toBeNull();
+    await flushMicrotasks();
+
+    // Overlapping Call 1 resolve while Call 2 initPlayback is STILL pending must NOT null Call 2 promise
+    resolveAdd1();
+    await p1;
+    await flushMicrotasks();
+    expect(player.playbackInitPromise).toBe(activeP2);
+    expect(player.playbackNode).toBeNull();
+
+    resolveAdd2();
+    expect(await p2).toBe(true);
+    expect(player.playbackNode).not.toBeNull();
+    expect(addCalls).toBe(2);
+
+    // Late Call 3 addModule rejection after dispose -> Call 4 emits zero onAudioError
+    player.dispose();
+    player.resetForNewCall();
+    const p3 = player.initPlayback();
+    await flushMicrotasks();
+    player.dispose();
+    player.resetForNewCall();
+    const p4 = player.initPlayback();
+    await flushMicrotasks();
+    rejectAdd3(new Error("stale worklet load failure"));
+    await p3;
+    await flushMicrotasks();
+    expect(errSpy).not.toHaveBeenCalled();
+    resolveAdd4();
+    expect(await p4).toBe(true);
+
+    // Overlapping captureInitPromise: Call 1 resolve while Call 2 getUserMedia is STILL pending
+    let resolveGum1 = null;
+    let resolveGum2 = null;
+    let gumCalls = 0;
+    const orphanStop = vi.fn();
+    vi.spyOn(player.mediaDevices, "getUserMedia").mockImplementation(() => {
+      gumCalls += 1;
+      if (gumCalls === 1) return new Promise((r) => { resolveGum1 = r; });
+      return new Promise((r) => { resolveGum2 = r; });
+    });
+    const cap1 = player.startCapture();
+    player.dispose();
+    player.resetForNewCall();
+    player.playbackNode = { port: { postMessage: vi.fn() }, disconnect: vi.fn() };
+    const cap2 = player.startCapture();
+    const activeCap2 = player.captureInitPromise;
+    expect(activeCap2).not.toBeNull();
+    resolveGum1({ getTracks: () => [{ onended: null, stop: orphanStop }], getAudioTracks: () => [] });
+    await cap1;
+    await flushMicrotasks();
+    expect(player.captureInitPromise).toBe(activeCap2);
+    expect(orphanStop).toHaveBeenCalledTimes(1);
+    const liveStop = vi.fn();
+    resolveGum2({ getTracks: () => [{ onended: null, stop: liveStop }], getAudioTracks: () => [] });
+    await cap2;
+    expect(liveStop).not.toHaveBeenCalled();
+    player.dispose();
+  });
+
+  it("M32-G2R2-L3: post-await drainingForClose bails cleanly and HTTP 404 resets isAudioSuspended", async () => {
+    const h = makeHarness();
+    await h.controller.startCall();
+    await flushMicrotasks();
+    const ws = h.sockets[0];
+    ws.serverOpen();
+    ws.serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    let resolveVerify = null;
+    h.api.verifyOtp.mockImplementationOnce(
+      () => new Promise((r) => { resolveVerify = r; })
+    );
+    const playSpy = vi.spyOn(h.controller.player, "playBase64Audio");
+    const p = h.controller.verifyOtp("123456");
+    await flushMicrotasks();
+
+    // Concurrent WS goodbye starts draining while REST OTP POST is still in flight
+    h.controller.drainingForClose = true;
+    h.controller._patchState({ uiState: "speaking" });
+    resolveVerify({
+      status: "success",
+      session_ended: false,
+      response_text: "Late verified",
+      tts_fallback: false,
+      audio_base64: btoa("late-audio"),
+      structured_data: {},
+    });
+    await p;
+    await flushMicrotasks();
+    expect(playSpy).not.toHaveBeenCalled();
+    expect(h.controller.state.uiState).toBe("speaking");
+
+    // HTTP 404 resets isAudioSuspended to false
+    const h404 = makeHarness();
+    await h404.controller.startCall();
+    await flushMicrotasks();
+    h404.sockets[0].serverOpen();
+    h404.sockets[0].serverJson("session.ready", { active_generation_id: 0, tts_streaming: true });
+    h404.controller._patchState({ isAudioSuspended: true });
+    const err404 = new Error("Session expired");
+    err404.status = 404;
+    h404.api.verifyOtp.mockRejectedValueOnce(err404);
+    await h404.controller.verifyOtp("123456");
+    await flushMicrotasks();
+    expect(h404.controller.state.uiState).toBe("error");
+    expect(h404.controller.state.isAudioSuspended).toBe(false);
+  });
 });
