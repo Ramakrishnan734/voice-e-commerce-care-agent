@@ -311,12 +311,21 @@ export class PCMPlaybackEngine {
         this.minAcceptedGenerationId = nextMin;
       }
 
-      // Silent fence-only update (M26-FA-M4): advance fence without disturbing active playback or emitting flushed.
+      // Silent fence-only update (M26-FA-M4 / M32-CONC-04): advance fence without disturbing active playback or emitting flushed.
       if (msg.fenceOnly === true) {
         if (this.activeGenerationId > 0 && this.activeGenerationId < this.minAcceptedGenerationId) {
           this._clearRing();
           this.activeGenerationId = 0;
           this.firstAudioPosted = false;
+          this.currentGenRenderedSamples = 0;
+          this.eosReceived = false;
+          if (this.state !== "RAMPING_DOWN") {
+            this.lastOutputSample = 0;
+            this.pendingFlushMeta = null;
+            this.rampStartSample = 0;
+            this.remainingRampSamples = 0;
+            this.state = "IDLE";
+          }
         }
         return;
       }

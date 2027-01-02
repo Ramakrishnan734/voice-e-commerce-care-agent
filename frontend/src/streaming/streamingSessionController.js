@@ -89,6 +89,7 @@ export class StreamingSessionController {
     this.drainingForClose = false;
     this.pendingSessionEndedClose = false;
     this.micTogglePending = false;
+    this._micToggleSeq = 0;
     this.goodbyeTimer = null;
     this.hasActiveAudioForGen = new Set();
 
@@ -311,6 +312,9 @@ export class StreamingSessionController {
   }
 
   _finishGoodbyeDrain() {
+    this.callToken += 1;
+    this._micToggleSeq += 1;
+    this._abortActiveRequest();
     this._clearGoodbyeTimer();
     this.drainingForClose = false;
     this.pendingSessionEndedClose = false;
@@ -338,6 +342,9 @@ export class StreamingSessionController {
   }
 
   _cleanupOnFatalClose(errorMessage) {
+    this.callToken += 1;
+    this._micToggleSeq += 1;
+    this._abortActiveRequest();
     this._clearGoodbyeTimer();
     this._clearPendingTokenRaf();
     this.drainingForClose = false;
@@ -364,6 +371,7 @@ export class StreamingSessionController {
   async startCall() {
     this.disposed = false;
     this.callToken += 1;
+    this._micToggleSeq += 1;
     const { token, signal } = this._beginRequest();
     this._clearGoodbyeTimer();
     this.drainingForClose = false;
@@ -443,6 +451,7 @@ export class StreamingSessionController {
 
   async endCall() {
     this.callToken += 1;
+    this._micToggleSeq += 1;
     this._abortActiveRequest();
     this._clearGoodbyeTimer();
     this._clearPendingTokenRaf();
@@ -492,6 +501,8 @@ export class StreamingSessionController {
   async toggleMic() {
     if (this.disposed || !this.state.sessionId || this.drainingForClose) return false;
     if (this.micTogglePending) return this.state.isMicActive;
+    const startCallToken = this.callToken;
+    const toggleSeq = ++this._micToggleSeq;
     this.player.unlockOnUserGesture();
     this.micTogglePending = true;
 
@@ -501,6 +512,13 @@ export class StreamingSessionController {
         const acked = await this.player.flushCaptureAndWait("audio_input_end", 150, {
           disableAfterFlush: true,
         });
+        if (
+          this.disposed ||
+          this.callToken !== startCallToken ||
+          this._micToggleSeq !== toggleSeq
+        ) {
+          return false;
+        }
         this.latencyTracker.recordCaptureEvent("capture.flush_completed", {
           metadata: { acked: Boolean(acked) },
         });
@@ -524,11 +542,19 @@ export class StreamingSessionController {
 
       this.latencyTracker.recordCaptureEvent("capture.start_requested");
       const started = await this.player.startCapture();
-      if (this.disposed || !this.state.sessionId || this.drainingForClose) {
-        if (started) this.player.stopCapture();
-        this.latencyTracker.recordCaptureEvent("capture.cancelled", {
-          metadata: { reason: "session_ended" },
-        });
+      if (
+        this.disposed ||
+        this.callToken !== startCallToken ||
+        this._micToggleSeq !== toggleSeq ||
+        !this.state.sessionId ||
+        this.drainingForClose
+      ) {
+        if (started && this.callToken === startCallToken) this.player.stopCapture();
+        if (this.callToken === startCallToken) {
+          this.latencyTracker.recordCaptureEvent("capture.cancelled", {
+            metadata: { reason: "session_ended" },
+          });
+        }
         return false;
       }
       if (started) {
@@ -545,7 +571,9 @@ export class StreamingSessionController {
       }
       return started;
     } finally {
-      this.micTogglePending = false;
+      if (this._micToggleSeq === toggleSeq) {
+        this.micTogglePending = false;
+      }
     }
   }
 
@@ -668,7 +696,7 @@ export class StreamingSessionController {
   }
 
   async _submitOtpAction(kind, otpCode) {
-    if (!this.state.sessionId || this.state.isOtpSubmitting || this.disposed) return;
+    if (!this.state.sessionId || this.state.isOtpSubmitting || this.disposed || this.drainingForClose) return;
 
     const cancelledGen = this.activeGenerationId;
     const minAcceptedBeforePost = cancelledGen > 0 ? cancelledGen + 1 : this.player.queue.minAcceptedGenerationId;
@@ -715,7 +743,7 @@ export class StreamingSessionController {
           ? await this.api.verifyOtp(sessionId, otpCode, undefined, { signal })
           : await this.api.resendOtp(sessionId, undefined, { signal });
       if (this.abortController?.signal === signal) this.abortController = null;
-      if (this.disposed || token !== this.callToken) return;
+      if (this.disposed || token !== this.callToken || this.drainingForClose) return;
 
       this.latencyTracker.recordOtpResponseReceived(turn);
 
@@ -765,6 +793,7 @@ export class StreamingSessionController {
           wsGenAtPost,
           interruptSeqAtPost,
         });
+        if (this.disposed || token !== this.callToken) return;
         if (playedRestAudio) {
           this.latencyTracker.recordOtpAudioPlayStarted();
         } else if (this.latencyTracker.inFlightOtpTurnKey) {
@@ -811,12 +840,22 @@ export class StreamingSessionController {
         errorCode: err?.status === 404 ? "session_expired" : "request_failed",
       });
       if (err?.status === 404) {
+        this.callToken += 1;
+        this._micToggleSeq += 1;
+        this._abortActiveRequest();
+        this._clearGoodbyeTimer();
+        this._clearPendingTokenRaf();
+        this.drainingForClose = false;
+        this.pendingSessionEndedClose = false;
+        this.micTogglePending = false;
         this.wsClient.close({ sendSessionEnd: false, suppressCallback: true });
         this.player.dispose();
+        this._clearPerEpochMaps();
         this.latencyTracker.finalizeOpenTurns("session_expired");
         this._patchState({
           sessionId: null,
           isMicActive: false,
+          isAudioSuspended: false,
           isOtpSubmitting: false,
           otpState: INITIAL_OTP_UI_STATE,
           devMockOtp: null,
@@ -1529,6 +1568,8 @@ export class StreamingSessionController {
   dispose() {
     this.disposed = true;
     this.callToken += 1;
+    this._micToggleSeq += 1;
+    this.micTogglePending = false;
     this._abortActiveRequest();
     this._clearGoodbyeTimer();
     this._clearPendingTokenRaf();

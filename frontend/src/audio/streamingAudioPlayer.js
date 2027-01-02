@@ -305,14 +305,16 @@ export class StreamingAudioPlayer {
     }
 
     const initEpoch = this.connectionEpoch;
-    this.playbackInitPromise = (async () => {
+    const initPromise = (async () => {
       try {
         await loadWorkletModuleCached(ctx, this.playbackWorkletUrl);
       } catch (err) {
-        this.onAudioError({
-          code: "worklet_load_failed",
-          message: `Could not load playback audio module: ${err?.message || "unknown error"}`,
-        });
+        if (!this.disposed && this.audioContext === ctx) {
+          this.onAudioError({
+            code: "worklet_load_failed",
+            message: `Could not load playback audio module: ${err?.message || "unknown error"}`,
+          });
+        }
         return false;
       }
 
@@ -336,10 +338,12 @@ export class StreamingAudioPlayer {
           },
         });
       } catch (err) {
-        this.onAudioError({
-          code: "worklet_load_failed",
-          message: `Could not initialize playback audio node: ${err?.message || "unknown error"}`,
-        });
+        if (!this.disposed && this.audioContext === ctx) {
+          this.onAudioError({
+            code: "worklet_load_failed",
+            message: `Could not initialize playback audio node: ${err?.message || "unknown error"}`,
+          });
+        }
         return false;
       }
 
@@ -380,10 +384,13 @@ export class StreamingAudioPlayer {
       this._pumpQueue();
       return true;
     })().finally(() => {
-      this.playbackInitPromise = null;
+      if (this.playbackInitPromise === initPromise) {
+        this.playbackInitPromise = null;
+      }
     });
 
-    return this.playbackInitPromise;
+    this.playbackInitPromise = initPromise;
+    return initPromise;
   }
 
   _postPlaybackConfig() {
@@ -1095,7 +1102,7 @@ export class StreamingAudioPlayer {
     }
 
     const startEpoch = this.captureStartEpoch;
-    this.captureInitPromise = (async () => {
+    const initPromise = (async () => {
       let stream;
       try {
         stream = await this.mediaDevices.getUserMedia({
@@ -1107,14 +1114,16 @@ export class StreamingAudioPlayer {
           },
         });
       } catch (err) {
-        const name = err?.name || "";
-        const message =
-          name === "NotAllowedError"
-            ? "Microphone permission was denied. Please allow access and try again."
-            : name === "NotFoundError"
-              ? "No microphone was found on this device."
-              : `Could not access microphone: ${err?.message || "unknown error"}`;
-        this.onAudioError({ code: name || "mic_error", message });
+        if (!this.disposed && this.audioContext === ctx && this.captureStartEpoch === startEpoch) {
+          const name = err?.name || "";
+          const message =
+            name === "NotAllowedError"
+              ? "Microphone permission was denied. Please allow access and try again."
+              : name === "NotFoundError"
+                ? "No microphone was found on this device."
+                : `Could not access microphone: ${err?.message || "unknown error"}`;
+          this.onAudioError({ code: name || "mic_error", message });
+        }
         return false;
       }
 
@@ -1131,10 +1140,12 @@ export class StreamingAudioPlayer {
         for (const track of stream.getTracks?.() || []) {
           track.stop();
         }
-        this.onAudioError({
-          code: "capture_worklet_load_failed",
-          message: `Could not load capture audio module: ${err?.message || "unknown error"}`,
-        });
+        if (!this.disposed && this.audioContext === ctx && this.captureStartEpoch === startEpoch) {
+          this.onAudioError({
+            code: "capture_worklet_load_failed",
+            message: `Could not load capture audio module: ${err?.message || "unknown error"}`,
+          });
+        }
         return false;
       }
 
@@ -1230,10 +1241,13 @@ export class StreamingAudioPlayer {
       this.captureEnabled = true;
       return true;
     })().finally(() => {
-      this.captureInitPromise = null;
+      if (this.captureInitPromise === initPromise) {
+        this.captureInitPromise = null;
+      }
     });
+    this.captureInitPromise = initPromise;
 
-    return this.captureInitPromise;
+    return initPromise;
   }
 
   setCaptureEnabled(enabled) {
@@ -1384,6 +1398,8 @@ export class StreamingAudioPlayer {
 
   dispose() {
     this.disposed = true;
+    this.captureInitPromise = null;
+    this.playbackInitPromise = null;
     // Send shutdown to both worklets BEFORE advancing connectionEpoch so they accept it (M26-AUD-H3).
     this.stopCapture();
     this._stopActiveBufferSource();
