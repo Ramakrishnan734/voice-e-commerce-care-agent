@@ -8,11 +8,13 @@ from pydantic import BaseModel, Field
 from app.api.routes.voice import _build_voice_response
 from app.contracts.voice_contracts import VoiceTurnResponse
 from app.core.logging import set_session_id
+from app.core.security import is_valid_session_id
 from app.orchestrator import OrchestratorGraph
 from app.services.session_store import (
     SessionLockTimeoutError,
     SessionNotFoundError,
     SessionStoreError,
+    SessionVersionConflictError,
 )
 from app.services.tts import TTSService
 
@@ -38,6 +40,11 @@ async def verify_session_otp(
     request: Request,
 ) -> VoiceTurnResponse:
     """Verify a typed 6-digit OTP for an active session and auto-resume any paused intent."""
+    if not is_valid_session_id(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id format.",
+        )
     set_session_id(session_id)
     started_at = time.perf_counter()
     latencies: dict[str, float] = {}
@@ -51,6 +58,16 @@ async def verify_session_otp(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found",
+        ) from exc
+    except SessionVersionConflictError as exc:
+        if exc.reason == "session_ended":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Session not found",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another request for this call is currently in progress. Please try again.",
         ) from exc
     except SessionLockTimeoutError as exc:
         raise HTTPException(
@@ -91,6 +108,11 @@ async def resend_session_otp(
     request: Request,
 ) -> VoiceTurnResponse:
     """Rotate and resend a 6-digit OTP for an active session subject to cooldown & limits."""
+    if not is_valid_session_id(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id format.",
+        )
     set_session_id(session_id)
     started_at = time.perf_counter()
     latencies: dict[str, float] = {}
@@ -104,6 +126,16 @@ async def resend_session_otp(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found",
+        ) from exc
+    except SessionVersionConflictError as exc:
+        if exc.reason == "session_ended":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Session not found",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another request for this call is currently in progress. Please try again.",
         ) from exc
     except SessionLockTimeoutError as exc:
         raise HTTPException(

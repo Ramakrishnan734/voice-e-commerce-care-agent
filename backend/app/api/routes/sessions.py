@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
 from app.core.logging import set_session_id
+from app.core.security import is_valid_session_id
 from app.services.session_store import RedisSessionStore, SessionStoreError
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
@@ -57,6 +58,11 @@ async def create_session(request: Request) -> SessionCreateResponse:
 @router.delete("/{session_id}", response_model=SessionDeleteResponse)
 async def delete_session(session_id: str, request: Request) -> SessionDeleteResponse:
     """End a support call session and immediately delete its Redis state."""
+    if not is_valid_session_id(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id format.",
+        )
     set_session_id(session_id)
     store: RedisSessionStore = request.app.state.session_store
     try:

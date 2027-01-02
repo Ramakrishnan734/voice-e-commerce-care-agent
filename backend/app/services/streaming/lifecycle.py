@@ -696,8 +696,17 @@ class ActiveStreamRegistry:
         for handle in handles:
             cleanup_fn = getattr(handle, "cleanup", None)
             if callable(cleanup_fn):
-                result = cleanup_fn(reason=reason)
-                if asyncio.iscoroutine(result):
-                    await result
-                closed += 1
+                try:
+                    result = cleanup_fn(reason=reason)
+                    if asyncio.iscoroutine(result):
+                        await result
+                    closed += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Failed cleaning up active stream handle during shutdown",
+                        extra={
+                            "event": "ws.shutdown_cleanup_error",
+                            "data": {"error_type": type(exc).__name__},
+                        },
+                    )
         return closed

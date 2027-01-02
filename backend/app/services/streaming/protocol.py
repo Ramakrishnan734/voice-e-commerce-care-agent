@@ -140,6 +140,26 @@ def _check_uint_range(name: str, value: Any, *, min_val: int, max_val: int, code
 _HEADER_STRUCT = struct.Struct(HEADER_FORMAT)
 
 
+def _as_byte_view(
+    raw: bytes | bytearray | memoryview,
+    *,
+    code: str,
+) -> bytes | bytearray | memoryview:
+    """Validate bytes-like input and cast contiguous typed/multi-dim memoryviews to 1D bytes."""
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ProtocolValidationError(code, "Binary data must be bytes-like.")
+    if isinstance(raw, memoryview):
+        try:
+            is_contiguous = raw.c_contiguous
+        except ValueError as exc:
+            raise ProtocolValidationError(code, "Binary memoryview has been released.") from exc
+        if not is_contiguous:
+            raise ProtocolValidationError(code, "Binary memoryview must be C-contiguous.")
+        if raw.format != "B" or raw.ndim != 1:
+            return raw.cast("B")
+    return raw
+
+
 def validate_binary_frame_fields(
     *,
     frame_type: int,
@@ -167,10 +187,9 @@ def validate_binary_frame_fields(
     )
     _check_uint_range("seq", seq, min_val=1, max_val=MAX_UINT32, code="invalid_sequence")
     _check_uint_range("ts_ms", ts_ms, min_val=0, max_val=MAX_UINT32, code="invalid_timestamp")
-    if not isinstance(payload, (bytes, bytearray, memoryview)):
-        raise ProtocolValidationError("invalid_payload", "Audio payload must be bytes-like.")
+    payload_view = _as_byte_view(payload, code="invalid_payload")
 
-    payload_len = payload.nbytes if isinstance(payload, memoryview) else len(payload)
+    payload_len = len(payload_view)
     if version != PROTOCOL_VERSION:
         raise ProtocolValidationError("unsupported_version", f"Unsupported version: {version:#x}.")
     if frame_type not in VALID_FRAME_TYPES:
@@ -222,19 +241,20 @@ def pack_binary_frame(
     max_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
 ) -> bytes:
     """Encode and strictly validate a v2.0 binary audio frame (16-byte BE header + payload)."""
+    payload_view = _as_byte_view(payload, code="invalid_payload")
     validate_binary_frame_fields(
         frame_type=frame_type,
         codec=codec,
         generation_id=generation_id,
         seq=seq,
         ts_ms=ts_ms,
-        payload=payload,
+        payload=payload_view,
         flags=flags,
         version=version,
         ext_header_negotiated=ext_header_negotiated,
         max_payload_bytes=max_payload_bytes,
     )
-    payload_bytes = payload if type(payload) is bytes else bytes(payload)
+    payload_bytes = payload_view if type(payload_view) is bytes else bytes(payload_view)
     return (
         _HEADER_STRUCT.pack(version, frame_type, codec, flags, generation_id, seq, ts_ms)
         + payload_bytes
@@ -248,15 +268,14 @@ def unpack_binary_frame(
     max_payload_bytes: int = MAX_BINARY_PAYLOAD_BYTES,
 ) -> BinaryAudioFrame:
     """Decode and strictly validate all 13 normative rules for a v2.0 binary audio frame."""
-    if not isinstance(raw, (bytes, bytearray, memoryview)):
-        raise ProtocolValidationError("invalid_frame", "Binary frame must be bytes-like.")
+    buf = _as_byte_view(raw, code="invalid_frame")
 
-    raw_len = raw.nbytes if isinstance(raw, memoryview) else len(raw)
+    raw_len = len(buf)
     if raw_len < HEADER_SIZE:
         raise ProtocolValidationError("truncated_frame", f"Frame length {raw_len} < {HEADER_SIZE}.")
 
     version, frame_type, codec, flags, generation_id, seq, ts_ms = _HEADER_STRUCT.unpack_from(
-        raw, 0
+        buf, 0
     )
     if version != PROTOCOL_VERSION:
         raise ProtocolValidationError("unsupported_version", f"Unsupported version: {version:#x}.")
@@ -295,7 +314,7 @@ def unpack_binary_frame(
             f"PCM16 payload byte length {payload_len} is odd.",
         )
 
-    payload = raw[HEADER_SIZE:] if type(raw) is bytes else bytes(raw[HEADER_SIZE:])
+    payload = buf[HEADER_SIZE:] if type(buf) is bytes else bytes(buf[HEADER_SIZE:])
     return BinaryAudioFrame(
         version=version,
         frame_type=frame_type,
@@ -453,7 +472,7 @@ def validate_optimistic_commit(
 
     Returns `(can_commit, reason, expected_cas_version)`.
     """
-    if latest is None or latest.status == "ended":
+    if latest is None or latest.status != "active":
         return False, "session_ended", None
     if latest.state_version == base.state_version:
         return True, "ok", latest.state_version

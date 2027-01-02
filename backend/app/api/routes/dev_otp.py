@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
 from app.core.logging import set_session_id
+from app.core.security import is_valid_session_id
 
 router = APIRouter(prefix="/dev", tags=["dev"])
 
@@ -28,6 +29,12 @@ async def get_dev_mock_otp(session_id: str, request: Request) -> DevOTPResponse:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Not found",
+        )
+
+    if not is_valid_session_id(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id format.",
         )
 
     set_session_id(session_id)

@@ -383,17 +383,24 @@ class AuthAgent(BaseSubAgent):
                 ),
             )
 
-        matched = False
-        if not challenge.is_decoy and challenge.pending_customer_id is not None:
-            matched = verify_otp_hash(
-                otp_code,
-                expected_hash=challenge.otp_hash,
-                secret_key=self._otp_secret_key,
-                session_id=session_id,
-                customer_id=challenge.pending_customer_id,
-                salt=challenge.otp_salt,
-                length=self._otp_length,
-            )
+        digest_ok = verify_otp_hash(
+            otp_code,
+            expected_hash=challenge.otp_hash,
+            secret_key=self._otp_secret_key,
+            session_id=session_id,
+            customer_id=(
+                challenge.pending_customer_id
+                if challenge.pending_customer_id is not None
+                else 0
+            ),
+            salt=challenge.otp_salt,
+            length=self._otp_length,
+        )
+        matched = bool(
+            not challenge.is_decoy
+            and challenge.pending_customer_id is not None
+            and digest_ok
+        )
 
         if not matched:
             new_attempts = challenge.verify_attempts + 1

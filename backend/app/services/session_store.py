@@ -9,10 +9,10 @@ import time
 from typing import Optional
 from uuid import uuid4
 
-import anyio
 from redis.asyncio import Redis
 
 from app.contracts.session_contracts import SessionState
+from app.core.async_safety import drain_tasks_shielded, run_shielded_cleanup
 from app.services.streaming.protocol import SessionSnapshotMeta, validate_optimistic_commit
 
 logger = logging.getLogger(__name__)
@@ -25,6 +25,14 @@ else
 end
 """
 
+_ATOMIC_INCR_EXPIRE_LUA = """
+local count = redis.call("INCR", KEYS[1])
+if count == 1 or redis.call("TTL", KEYS[1]) == -1 then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+end
+return count
+"""
+
 _SAVE_SESSION_CAS_LUA = """
 local cur = redis.call("GET", KEYS[1])
 if not cur then
@@ -34,7 +42,7 @@ local ok, decoded = pcall(cjson.decode, cur)
 if not ok or type(decoded) ~= "table" then
     return -2
 end
-if decoded["status"] == "ended" then
+if decoded["status"] ~= "active" then
     return -3
 end
 local cur_ver = tonumber(decoded["state_version"] or 0)
@@ -44,6 +52,11 @@ end
 redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
 return 1
 """
+
+
+def _require_positive_int(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1.")
 
 
 class SessionNotFoundError(Exception):
@@ -87,6 +100,7 @@ class RedisSessionStore:
         ttl_seconds: int = 1800,
         key_prefix: str = "session:",
     ) -> None:
+        _require_positive_int("ttl_seconds", ttl_seconds)
         self._redis = redis_client
         self._ttl_seconds = ttl_seconds
         self._key_prefix = key_prefix
@@ -154,8 +168,8 @@ class RedisSessionStore:
         expected_version: int,
     ) -> SessionState:
         """Atomically persist `state` only if Redis holds `state_version == expected_version`."""
-        if expected_version < 0:
-            raise ValueError("expected_version must be >= 0")
+        if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0:
+            raise ValueError("expected_version must be an integer >= 0")
 
         now = datetime.now(timezone.utc)
         next_version = expected_version + 1
@@ -263,13 +277,43 @@ class RedisSessionStore:
         poll_interval: float = 0.05,
     ) -> str:
         """Acquire a per-session Redis mutex (`SET NX EX`) and return its ownership token."""
+        _require_positive_int("ttl_seconds", ttl_seconds)
         token = uuid4().hex
         key = self.lock_key_for(session_id)
         deadline = time.monotonic() + wait_timeout
 
         while True:
+            set_task = asyncio.create_task(
+                self._redis.set(key, token, nx=True, ex=ttl_seconds)
+            )
             try:
-                acquired = await self._redis.set(key, token, nx=True, ex=ttl_seconds)
+                acquired = await asyncio.shield(set_task)
+            except asyncio.CancelledError:
+                need_release = True
+                if not set_task.done():
+                    set_task.cancel()
+                    try:
+                        await drain_tasks_shielded([set_task], timeout=0.5)
+                    except asyncio.CancelledError:
+                        pass
+                if set_task.done() and not set_task.cancelled():
+                    try:
+                        exc = set_task.exception()
+                    except Exception:
+                        exc = None
+                    if exc is None and not set_task.result():
+                        need_release = False
+                # Best-effort ownership-checked release if SET committed on Redis before/during cancel.
+                if need_release:
+                    try:
+                        await run_shielded_cleanup(
+                            self.release_session_lock(session_id, token),
+                            timeout=1.5,
+                            suppress_exceptions=True,
+                        )
+                    except asyncio.CancelledError:
+                        pass
+                raise
             except Exception as exc:
                 raise SessionStoreError(f"Failed to acquire lock for {session_id}: {exc}") from exc
 
@@ -307,8 +351,11 @@ class RedisSessionStore:
         try:
             yield
         finally:
-            with anyio.CancelScope(shield=True):
-                await self.release_session_lock(session_id, token)
+            await run_shielded_cleanup(
+                self.release_session_lock(session_id, token),
+                timeout=2.0,
+                suppress_exceptions=True,
+            )
 
     @staticmethod
     def _otp_send_rl_key(mobile_hmac: str) -> str:
@@ -326,17 +373,20 @@ class RedisSessionStore:
         window_seconds: int,
     ) -> tuple[bool, int]:
         """Atomically enforce cross-session OTP send throttling per HMAC-hashed mobile."""
+        _require_positive_int("max_sends", max_sends)
+        _require_positive_int("window_seconds", window_seconds)
         key = self._otp_send_rl_key(mobile_hmac)
         try:
-            count = int(await self._redis.incr(key))
-            if count == 1:
-                await self._redis.expire(key, window_seconds)
+            count = int(
+                await self._redis.eval(_ATOMIC_INCR_EXPIRE_LUA, 1, key, str(window_seconds))
+            )
             return count <= max_sends, count
         except Exception as exc:
             raise SessionStoreError(f"Failed OTP send rate-limit check: {exc}") from exc
 
     async def is_otp_failure_locked(self, mobile_hmac: str, *, max_failures: int) -> bool:
         """Return True if cross-session failed OTP verifications reached `max_failures`."""
+        _require_positive_int("max_failures", max_failures)
         key = self._otp_fail_rl_key(mobile_hmac)
         try:
             raw = await self._redis.get(key)
@@ -352,11 +402,13 @@ class RedisSessionStore:
         window_seconds: int,
     ) -> tuple[bool, int]:
         """Increment cross-session failed OTP counter and return `(is_now_locked, count)`."""
+        _require_positive_int("max_failures", max_failures)
+        _require_positive_int("window_seconds", window_seconds)
         key = self._otp_fail_rl_key(mobile_hmac)
         try:
-            count = int(await self._redis.incr(key))
-            if count == 1:
-                await self._redis.expire(key, window_seconds)
+            count = int(
+                await self._redis.eval(_ATOMIC_INCR_EXPIRE_LUA, 1, key, str(window_seconds))
+            )
             return count >= max_failures, count
         except Exception as exc:
             raise SessionStoreError(f"Failed to record OTP failure: {exc}") from exc

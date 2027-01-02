@@ -33,9 +33,21 @@ _SENSITIVE_KEY_NAMES = frozenset(
         "gemini_api_key",
         "xi-api-key",
         "xi_api_key",
+        "x-api-key",
+        "x_api_key",
         "api-subscription-key",
+        "api_subscription_key",
         "x-goog-api-key",
         "x_goog_api_key",
+        "proxy-authorization",
+        "proxy_authorization",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "api-key",
+        "client_secret",
+        "secret_key",
         "raw_audio",
         "audio_bytes",
         "pcm_payload",
@@ -48,6 +60,8 @@ _SENSITIVE_KEY_NAMES = frozenset(
         "verification_code",
         "passcode",
         "twilio_auth_token",
+        "credential",
+        "signature",
     }
 )
 _PHONE_KEY_NAMES = frozenset({"mobile", "mobile_number", "phone", "phone_number"})
@@ -57,7 +71,159 @@ _INDIAN_OR_PLUS_PHONE_RE = re.compile(
 )
 _GENERIC_10_DIGIT_RE = re.compile(r"(?<!\w)\d{10}(?!\w)")
 _INLINE_OTP_RE = re.compile(
-    r"(?i)\b((?:otp|verification\s+code|passcode|security\s+code)\s*(?:is|:|=)?\s*)\d{4,8}\b"
+    r"""(?i)\b((?:otp_code|otp|one[- ]time(?:[ -]pass(?:word|code))?|verification\s++code|passcode|security\s++code)(?:\s*+(?:is\b|[:=]))?\s*+["']?)(?!\d{4}-\d{2}-\d{2}\b)\d(?:[ -]++\d|\d){3,7}\b"""
+)
+_LOG_GLUED_TAIL_ANY = r"""(?:[^\s,;}\]]++|[}\]]++(?=[^\s,;&}\]])[^\s,;}\]]*+)*+"""
+_LOG_GLUED_TAIL_KV = r"""(?:[^&\s#,;}\]]++|[}\]]++(?=[^&\s#,;}\]])[^&\s#,;}\]]*+)*+"""
+_LOG_REDACTED_RUN_ANY = r"""\[REDACTED(?:_OTP)?\]\]*+""" + _LOG_GLUED_TAIL_ANY
+_LOG_REDACTED_RUN_KV = r"""\[REDACTED(?:_OTP)?\]\]*+""" + _LOG_GLUED_TAIL_KV
+_LOG_DQ_ANY = r'"(?:\\[\s\S]|[^"\\])*+(?:\\)?(?:"' + _LOG_GLUED_TAIL_ANY + r")?"
+_LOG_SQ_ANY = r"'(?:\\[\s\S]|[^'\\])*+(?:\\)?(?:'" + _LOG_GLUED_TAIL_ANY + r")?"
+_LOG_DQ_KV = r'"(?:\\[\s\S]|[^"\\])*+(?:\\)?(?:"' + _LOG_GLUED_TAIL_KV + r")?"
+_LOG_SQ_KV = r"'(?:\\[\s\S]|[^'\\])*+(?:\\)?(?:'" + _LOG_GLUED_TAIL_KV + r")?"
+_LOG_VAL_ANY = (
+    r"""(?:"""
+    + _LOG_DQ_ANY
+    + r"""|"""
+    + _LOG_SQ_ANY
+    + r"""|"""
+    + _LOG_REDACTED_RUN_ANY
+    + r"""|[^\s,;"'}\]]++"""
+    + _LOG_GLUED_TAIL_ANY
+    + r""")"""
+)
+_LOG_VAL_KV_EQ = (
+    r"""(?:"""
+    + _LOG_DQ_KV
+    + r"""|"""
+    + _LOG_SQ_KV
+    + r"""|"""
+    + _LOG_REDACTED_RUN_KV
+    + r"""|[^&\s#"',;}\]]++"""
+    + _LOG_GLUED_TAIL_KV
+    + r""")"""
+)
+_LOG_AUTH_PARAM_ITEM = r"[A-Za-z0-9._-]++=" + _LOG_VAL_ANY
+_LOG_AUTH_PARAM_LIST = _LOG_AUTH_PARAM_ITEM + r"(?:\s*+,\s*+" + _LOG_AUTH_PARAM_ITEM + r")*+"
+_LOG_CRED_TOKEN_PAT = (
+    r"""(?:"""
+    + _LOG_DQ_ANY
+    + r"""|"""
+    + _LOG_SQ_ANY
+    + r"""|(?:(?=[^\s,;"'}\]]*[\d:=_+/-])|(?=[^\s,;"'}\]]*[a-z])(?=[^\s,;"'}\]][^\s,;"'}\]]*[A-Z]))[^\s,;"'}\]]{5,})"""
+)
+_LOG_SCHEME_TRAILING_TOK = r"""(?:""" + _LOG_CRED_TOKEN_PAT + r"""|[^\s,;"'}\]]{8,})"""
+_LOG_BARE_CRED_VALUE = (
+    r"(?:"
+    + _LOG_REDACTED_RUN_ANY
+    + r"|\[REDACTED(?!\])[^\s,;" + '"' + r"'}\]]*+\]?+"
+    + _LOG_GLUED_TAIL_ANY
+    + r"|"
+    + _LOG_CRED_TOKEN_PAT
+    + r")"
+)
+_LOG_CLEAN_TAIL = r"""(?:[\s,;&]|[:.)}]++(?:\]++(?=[\s,;&]|$)|(?=[\s,;&]|$))|$)"""
+_LOG_CLEAN_QUOTED_TAIL = r"""(?:[\s,;&]|[:.)}\]]++(?=[\s,;&]|$)|$)"""
+_LOG_CLEAN_KV_TAIL = r"""(?:[&\s#,;]|[:.)}]++(?:\]++(?=[&\s#,;]|$)|(?=[&\s#,;]|$))|$)"""
+_LOG_CLEAN_KV_QUOTED_TAIL = r"""(?:[&\s#,;]|[:.)}\]]++(?=[&\s#,;]|$)|$)"""
+_LOG_CLEAN_REDACTED_LA = (
+    r"""(?!(?:"\[REDACTED\]"|'\[REDACTED\]')"""
+    + _LOG_CLEAN_QUOTED_TAIL
+    + r"""|\[REDACTED\]"""
+    + _LOG_CLEAN_TAIL
+    + r""")"""
+)
+_LOG_CLEAN_KV_REDACTED_LA = (
+    r"""(?!(?:"\[REDACTED\]"|'\[REDACTED\]')"""
+    + _LOG_CLEAN_KV_QUOTED_TAIL
+    + r"""|\[REDACTED\]"""
+    + _LOG_CLEAN_KV_TAIL
+    + r""")"""
+)
+_LOG_CLEAN_AUTH_REDACTED_LA = (
+    r"""(?!(?:(?:[A-Za-z0-9._-]+\s+)?(?:"\[REDACTED\]"|'\[REDACTED\]')"""
+    + _LOG_CLEAN_QUOTED_TAIL
+    + r"""|(?:[A-Za-z0-9._-]+\s+)?\[REDACTED\]"""
+    + _LOG_CLEAN_TAIL
+    + r"""))"""
+)
+_LOG_NEXT_HEADER_LABEL_LA = (
+    r"""(?!(?i:authorization|proxy-authorization|xi-api-key|x-api-key|x-goog-api-key|api-subscription-key)\s*[:=])"""
+)
+_LOG_AUTH_HEADER_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_-])(["']?(?:authorization|proxy-authorization)["']?\s*[:=]\s*)"""
+    + _LOG_CLEAN_AUTH_REDACTED_LA
+    + r"""(?:(?:[A-Za-z0-9._-]+\s+)?(?:"""
+    + _LOG_AUTH_PARAM_LIST
+    + r"""|"""
+    + _LOG_VAL_ANY
+    + r"""))"""
+)
+_LOG_OTHER_HEADER_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_-])(["']?(?:xi-api-key|x-api-key|x-goog-api-key|api-subscription-key)["']?\s*[:=]\s*)"""
+    + _LOG_CLEAN_REDACTED_LA
+    + _LOG_VAL_ANY
+)
+_LOG_REDACTED_CRED_AFTER_RE = re.compile(
+    r"""\b((?i:authorization|proxy-authorization)\s*[:=]\s*(?:(?i:bearer|basic|token|digest|apikey)\s+["']?\[REDACTED\]['"]?(?=\s+"""
+    + _LOG_NEXT_HEADER_LABEL_LA
+    + _LOG_SCHEME_TRAILING_TOK
+    + r""")|(?:[A-Za-z0-9._-]+\s+)?["']?\[REDACTED\]['"]?(?=\s+"""
+    + _LOG_NEXT_HEADER_LABEL_LA
+    + _LOG_CRED_TOKEN_PAT
+    + r"""))|\b(?i:bearer|apikey)\s+["']?\[REDACTED\]['"]?(?=\s+"""
+    + _LOG_NEXT_HEADER_LABEL_LA
+    + _LOG_SCHEME_TRAILING_TOK
+    + r"""))(?:\s+"""
+    + _LOG_NEXT_HEADER_LABEL_LA
+    + _LOG_SCHEME_TRAILING_TOK
+    + r""")+"""
+)
+_LOG_REDACTED_AUTH_PARAM_AFTER_RE = re.compile(
+    r"""\b((?i:authorization|proxy-authorization)\s*[:=]\s*(?:[A-Za-z0-9._-]+\s+)?["']?\[REDACTED\]['"]?|(?i:digest)\s+["']?\[REDACTED\]['"]?)(?:\s*+,\s*+"""
+    + _LOG_AUTH_PARAM_ITEM
+    + r""")+"""
+)
+_LOG_BEARER_RE = re.compile(
+    r"""(?i)\b(bearer|apikey)\s+""" + _LOG_CLEAN_REDACTED_LA + _LOG_VAL_ANY
+)
+_LOG_BARE_CRED_SCHEME_RE = re.compile(
+    r"""\b((?i:basic|token|digest))\s+"""
+    + _LOG_CLEAN_REDACTED_LA
+    + r"""(?:"""
+    + _LOG_AUTH_PARAM_LIST
+    + r"""|"""
+    + _LOG_BARE_CRED_VALUE
+    + r""")"""
+)
+_LOG_KV_KEY_NAMES = (
+    r"(?:[a-z0-9_-]{1,32}[_-]api[_-]?key|api[_-]?key|apikey|token|"
+    r"access_token|refresh_token|id_token|secret|client_secret|secret_key|"
+    r"otp_secret_key|password|passwd|auth_token|twilio_auth_token|credential|signature)"
+)
+_LOG_KV_SCHEME_PREFIX = r"(?:(?i:bearer|basic|token|digest|apikey)\s++)?"
+_LOG_KV_SECRET_RE = re.compile(
+    r"""(?i)((?<![A-Za-z0-9_-])["']?"""
+    + _LOG_KV_KEY_NAMES
+    + r"""["']?\s*[:=]\s*)"""
+    + _LOG_CLEAN_KV_REDACTED_LA
+    + _LOG_KV_SCHEME_PREFIX
+    + r"""(?:"""
+    + _LOG_AUTH_PARAM_LIST
+    + r"""|"""
+    + _LOG_VAL_KV_EQ
+    + r""")"""
+)
+_LOG_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"gsk[_-][A-Za-z0-9_-]{8,}|"
+    r"sk[_-][A-Za-z0-9_-]{8,}|"
+    r"ghp_[A-Za-z0-9]{8,}|"
+    r"gho_[A-Za-z0-9]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{8,}|"
+    r"AIza[0-9A-Za-z_-]{8,}|"
+    r"xi-[A-Za-z0-9_-]{8,}"
+    r")"
 )
 
 
@@ -152,8 +318,16 @@ def mask_mobile_number(value: str) -> str:
 
 
 def sanitize_log_text(text: str) -> str:
-    """Mask mobile numbers and inline OTP phrases embedded in free-form log strings."""
-    masked = _INDIAN_OR_PLUS_PHONE_RE.sub(lambda m: mask_mobile_number(m.group(0)), text)
+    """Mask mobile numbers, inline OTPs, auth headers, and API keys in free-form log strings."""
+    masked = _LOG_AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
+    masked = _LOG_REDACTED_CRED_AFTER_RE.sub(r"\1", masked)
+    masked = _LOG_REDACTED_AUTH_PARAM_AFTER_RE.sub(r"\1", masked)
+    masked = _LOG_OTHER_HEADER_RE.sub(r"\1[REDACTED]", masked)
+    masked = _LOG_KV_SECRET_RE.sub(r"\1[REDACTED]", masked)
+    masked = _LOG_BEARER_RE.sub(r"\1 [REDACTED]", masked)
+    masked = _LOG_BARE_CRED_SCHEME_RE.sub(r"\1 [REDACTED]", masked)
+    masked = _LOG_TOKEN_PREFIX_RE.sub("[REDACTED]", masked)
+    masked = _INDIAN_OR_PLUS_PHONE_RE.sub(lambda m: mask_mobile_number(m.group(0)), masked)
     masked = _GENERIC_10_DIGIT_RE.sub(lambda m: mask_mobile_number(m.group(0)), masked)
     return _INLINE_OTP_RE.sub(r"\1[REDACTED_OTP]", masked)
 
@@ -165,21 +339,23 @@ def sanitize_log_payload(obj: Any) -> Any:
     if isinstance(obj, dict):
         sanitized: dict[str, Any] = {}
         for key, val in obj.items():
-            key_lower = str(key).lower()
-            if key_lower in _SENSITIVE_KEY_NAMES:
-                sanitized[key] = "[REDACTED]"
+            raw_key = str(key)
+            key_lower = raw_key.lower()
+            clean_key = sanitize_log_text(raw_key)
+            if key_lower in _SENSITIVE_KEY_NAMES or key_lower.endswith(("_api_key", "-api-key")):
+                sanitized[clean_key] = "[REDACTED]"
             elif key_lower in _PHONE_KEY_NAMES and isinstance(val, str):
-                sanitized[key] = mask_mobile_number(val)
+                sanitized[clean_key] = mask_mobile_number(val)
             else:
-                sanitized[key] = sanitize_log_payload(val)
+                sanitized[clean_key] = sanitize_log_payload(val)
         return sanitized
-    if isinstance(obj, list):
-        return [sanitize_log_payload(item) for item in obj]
-    if isinstance(obj, tuple):
+    if isinstance(obj, (list, tuple, set, frozenset)):
         return [sanitize_log_payload(item) for item in obj]
     if isinstance(obj, str):
         return sanitize_log_text(obj)
-    return obj
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    return sanitize_log_text(str(obj))
 
 
 class JsonFormatter(logging.Formatter):

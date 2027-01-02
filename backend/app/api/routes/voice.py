@@ -15,12 +15,14 @@ from app.contracts.stt_contracts import (
 )
 from app.contracts.voice_contracts import VoiceTurnResponse
 from app.core.logging import sanitize_log_text, set_session_id
+from app.core.security import is_valid_session_id
 from app.orchestrator import OrchestratorGraph
 from app.services.session_store import (
     RedisSessionStore,
     SessionLockTimeoutError,
     SessionNotFoundError,
     SessionStoreError,
+    SessionVersionConflictError,
 )
 from app.services.stt import STTService
 from app.services.tts import TTSService
@@ -98,6 +100,11 @@ async def process_voice_turn(
     audio: UploadFile = File(...),
 ) -> VoiceTurnResponse:
     """Process one full REST voice turn: STT -> LangGraph Orchestrator -> TTS."""
+    if not is_valid_session_id(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id format.",
+        )
     set_session_id(session_id)
     started_at = time.perf_counter()
     latencies: dict[str, float] = {}
@@ -108,14 +115,14 @@ async def process_voice_turn(
     tts_service: TTSService = request.app.state.tts_service
 
     try:
-        exists = await session_store.exists(session_id)
+        session_state = await session_store.get_session(session_id)
     except SessionStoreError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Session store unavailable.",
         ) from exc
 
-    if not exists:
+    if session_state is None or session_state.status != "active":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found",
@@ -197,6 +204,16 @@ async def process_voice_turn(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found",
+        ) from exc
+    except SessionVersionConflictError as exc:
+        if exc.reason == "session_ended":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Session not found",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another request for this call is currently in progress. Please try again.",
         ) from exc
     except SessionLockTimeoutError as exc:
         raise HTTPException(

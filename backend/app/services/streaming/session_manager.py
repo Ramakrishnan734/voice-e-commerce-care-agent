@@ -8,8 +8,11 @@ import re
 import time
 from typing import Any, Optional, Protocol
 
-import anyio
-
+from app.core.async_safety import (
+    _retrieve_task_exception,
+    drain_tasks_shielded,
+    run_shielded_cleanup,
+)
 from app.core.logging import clear_request_context, set_stream_context
 from app.orchestrator.nodes import format_interrupted_assistant_text
 from app.services.session_store import RedisSessionStore, SessionStoreError
@@ -2371,7 +2374,7 @@ class StreamingSession:
                     self._downlink_idle.set()
 
     async def _close_stt_session_safely(self, stt_session: StreamingSTTSession) -> None:
-        with anyio.CancelScope(shield=True):
+        async def _do_close() -> None:
             try:
                 await stt_session.close()
             except Exception as exc:
@@ -2382,6 +2385,8 @@ class StreamingSession:
                         "data": {"error_type": type(exc).__name__},
                     },
                 )
+
+        await run_shielded_cleanup(_do_close(), timeout=1.5, suppress_exceptions=True)
 
     async def _ensure_stt_session_started(
         self,
@@ -3051,6 +3056,7 @@ class StreamingSession:
         to_cancel = [t for t in list(self._tasks) if t is not current and not t.done()]
         for task in to_cancel:
             task.cancel()
+            task.add_done_callback(_retrieve_task_exception)
         self._detached_cleanup_tasks.clear()
 
         self.uplink_queue.clear()
@@ -3061,7 +3067,7 @@ class StreamingSession:
         self.registry.unregister_nowait(self.session_id, self)
 
         try:
-            with anyio.move_on_after(1.5, shield=True):
+            async def _shielded_teardown() -> None:
                 cleanup_tasks: list[asyncio.Task[None]] = [
                     asyncio.create_task(
                         self._run_pending_response_cleanups(timeout_per_token=0.5)
@@ -3082,15 +3088,27 @@ class StreamingSession:
                         )
                     raise
                 if to_cancel:
-                    done, _ = await asyncio.wait(to_cancel, timeout=1.0)
+                    done, pending = await asyncio.wait(to_cancel, timeout=1.0)
                     for task in done:
                         if not task.cancelled():
                             _ = task.exception()
+                    for task in pending:
+                        task.add_done_callback(_retrieve_task_exception)
+
+            cancelled_in_cleanup = False
+            try:
+                await run_shielded_cleanup(
+                    _shielded_teardown(), timeout=2.0, suppress_exceptions=True
+                )
+            except asyncio.CancelledError:
+                cancelled_in_cleanup = True
             for task in to_cancel:
                 if task.done():
                     self._tasks.discard(task)
             if current is not None and current.done():
                 self._tasks.discard(current)
+            if cancelled_in_cleanup:
+                raise asyncio.CancelledError()
         finally:
             self._bind_log_context()
             logger.info(
@@ -3238,8 +3256,7 @@ class StreamingSessionManager:
                     for task in to_drain:
                         task.cancel()
                     if to_drain:
-                        with anyio.move_on_after(0.5, shield=True):
-                            await asyncio.gather(*to_drain, return_exceptions=True)
+                        await drain_tasks_shielded(to_drain, timeout=0.5)
 
                 if close_task in done and receive_task not in done:
                     close_code = stream._close_requested_code or WS_CLOSE_NORMAL

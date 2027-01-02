@@ -13,9 +13,9 @@ import time
 from typing import Any, Optional
 from urllib.parse import urlencode
 
-import anyio
 import websockets
 
+from app.core.async_safety import _retrieve_task_exception, run_shielded_cleanup
 from app.core.live_provider_gate import is_valid_api_key
 from app.core.logging import sanitize_log_text
 from app.services.streaming.lifecycle import TurnCancellationToken
@@ -706,34 +706,37 @@ class SarvamSaarasStreamingSession(StreamingSTTSession):
         self._recv_task = None
         if recv_task is not None and recv_task is not current and not recv_task.done():
             recv_task.cancel()
+            recv_task.add_done_callback(_retrieve_task_exception)
 
         ws = self._ws
         ws_cm = self._ws_cm
         self._ws = None
         self._ws_cm = None
 
-        with anyio.CancelScope(shield=True):
-            try:
-                if ws_cm is not None:
-                    try:
-                        await ws_cm.__aexit__(None, None, None)
-                    except Exception:
-                        pass
-                elif ws is not None:
-                    try:
-                        await ws.close()
-                    except Exception:
-                        pass
-                if recv_task is not None and recv_task is not current:
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.gather(recv_task, return_exceptions=True),
-                            timeout=1.0,
-                        )
-                    except asyncio.TimeoutError:
-                        pass
-            finally:
-                self._push_sentinel()
+        async def _close_inner() -> None:
+            if ws_cm is not None:
+                try:
+                    await ws_cm.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            elif ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            if recv_task is not None and recv_task is not current:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(recv_task, return_exceptions=True),
+                        timeout=1.0,
+                    )
+                except asyncio.TimeoutError:
+                    recv_task.add_done_callback(_retrieve_task_exception)
+
+        try:
+            await run_shielded_cleanup(_close_inner(), timeout=1.5, suppress_exceptions=True)
+        finally:
+            self._push_sentinel()
 
 
 class SarvamSaarasStreamingProvider(StreamingSTTProvider):

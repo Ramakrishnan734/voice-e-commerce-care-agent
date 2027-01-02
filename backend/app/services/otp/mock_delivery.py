@@ -15,7 +15,10 @@ class MockOTPDeliveryService(OTPDeliveryService):
 
     provider_name: str = "mock"
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_entries: int = 1024) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError("max_entries must be an integer >= 1.")
+        self._max_entries = max_entries
         self._store: dict[str, tuple[str, float]] = {}
 
     async def send_otp(
@@ -27,7 +30,18 @@ class MockOTPDeliveryService(OTPDeliveryService):
         ttl_seconds: int,
     ) -> None:
         """Store OTP in memory until `ttl_seconds` elapses; never log plaintext OTP or phone."""
-        expires_at = time.monotonic() + max(1, ttl_seconds)
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be an integer >= 1.")
+        now = time.monotonic()
+        expired = [sid for sid, (_code, exp) in self._store.items() if now >= exp]
+        for sid in expired:
+            self._store.pop(sid, None)
+        if session_id in self._store:
+            self._store.pop(session_id, None)
+        elif len(self._store) >= self._max_entries:
+            oldest_sid = next(iter(self._store))
+            self._store.pop(oldest_sid, None)
+        expires_at = now + max(1, ttl_seconds)
         self._store[session_id] = (otp_code, expires_at)
         logger.info(
             "Mock OTP dispatched for local development",

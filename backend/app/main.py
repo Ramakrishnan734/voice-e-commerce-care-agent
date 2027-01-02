@@ -449,8 +449,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @fastapi_app.middleware("http")
     async def request_context_middleware(request: Request, call_next):
-        request_id = request.headers.get("X-Request-ID") or uuid4().hex
-        session_id = request.headers.get("X-Session-ID") or request.path_params.get("session_id")
+        from app.core.security import sanitize_header_id
+
+        request_id = sanitize_header_id(request.headers.get("X-Request-ID")) or uuid4().hex
+        session_id = sanitize_header_id(request.headers.get("X-Session-ID"))
         set_request_id(request_id)
         if session_id:
             set_session_id(str(session_id))

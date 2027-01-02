@@ -35,35 +35,64 @@ _MULTI_WS_RE = re.compile(r"\s+")
 # Strictly linear O(n) composable value fragments using possessive quantifiers (zero backtracking, preserves JSON closures).
 _GLUED_TAIL_ANY = r"""(?:[^\s,;}\]]++|[}\]]++(?=[^\s,;&}\]])[^\s,;}\]]*+)*+"""
 _GLUED_TAIL_KV = r"""(?:[^&\s#,;}\]]++|[}\]]++(?=[^&\s#,;}\]])[^&\s#,;}\]]*+)*+"""
-_REDACTED_RUN_ANY = r"""\[REDACTED\]\]*+""" + _GLUED_TAIL_ANY
-_REDACTED_RUN_KV = r"""\[REDACTED\]\]*+""" + _GLUED_TAIL_KV
+_REDACTED_RUN_ANY = r"""\[REDACTED(?:_OTP)?\]\]*+""" + _GLUED_TAIL_ANY
+_REDACTED_RUN_KV = r"""\[REDACTED(?:_OTP)?\]\]*+""" + _GLUED_TAIL_KV
+_QUOTED_DQ_ANY = r'"(?:\\[\s\S]|[^"\\])*+(?:\\)?(?:"' + _GLUED_TAIL_ANY + r")?"
+_QUOTED_SQ_ANY = r"'(?:\\[\s\S]|[^'\\])*+(?:\\)?(?:'" + _GLUED_TAIL_ANY + r")?"
+_QUOTED_DQ_KV = r'"(?:\\[\s\S]|[^"\\])*+(?:\\)?(?:"' + _GLUED_TAIL_KV + r")?"
+_QUOTED_SQ_KV = r"'(?:\\[\s\S]|[^'\\])*+(?:\\)?(?:'" + _GLUED_TAIL_KV + r")?"
 _VAL_ANY = (
-    r"""(?:"[^"]*(?:""" + '"' + _GLUED_TAIL_ANY + r""")?|'[^']*(?:'""" + _GLUED_TAIL_ANY + r""")?|"""
+    r"""(?:"""
+    + _QUOTED_DQ_ANY
+    + r"""|"""
+    + _QUOTED_SQ_ANY
+    + r"""|"""
     + _REDACTED_RUN_ANY
     + r"""|[^\s,;"'}\]]++"""
     + _GLUED_TAIL_ANY
     + r""")"""
 )
 _VAL_KV_EQ = (
-    r"""(?:"[^"]*(?:""" + '"' + _GLUED_TAIL_KV + r""")?|'[^']*(?:'""" + _GLUED_TAIL_KV + r""")?|"""
+    r"""(?:"""
+    + _QUOTED_DQ_KV
+    + r"""|"""
+    + _QUOTED_SQ_KV
+    + r"""|"""
     + _REDACTED_RUN_KV
     + r"""|[^&\s#"',;}\]]++"""
     + _GLUED_TAIL_KV
     + r""")"""
 )
+_AUTH_PARAM_ITEM = r"[A-Za-z0-9._-]++=" + _VAL_ANY
+_AUTH_PARAM_LIST = _AUTH_PARAM_ITEM + r"(?:\s*+,\s*+" + _AUTH_PARAM_ITEM + r")*+"
+_KV_SCHEME_PREFIX = r"(?:(?i:bearer|basic|token|digest|apikey)\s++)?"
+_KV_KEY_NAMES = (
+    r"(?:[a-z0-9_-]{1,32}[_-]api[_-]?key|api[_-]?key|apikey|key|token|"
+    r"access_token|refresh_token|id_token|auth_token|twilio_auth_token|auth|"
+    r"client_secret|secret_key|otp_secret_key|secret|password|passwd|credential|signature)"
+)
+_JSON_UNQUOTED_KEY_NAMES = (
+    r"(?:[a-z0-9_-]{1,32}[_-]api[_-]?key|api[_-]?key|apikey|token|"
+    r"access_token|refresh_token|id_token|auth_token|twilio_auth_token|auth|"
+    r"client_secret|secret_key|otp_secret_key|secret|password|passwd|credential|signature)"
+)
 # Linear O(n) credential-shaped token (never combine with global (?i)!):
-# - quoted string (incl. unclosed quote / post-quote glued suffix), OR
+# - quoted string (incl. escaped quotes, unclosed quote, post-quote glued suffix), OR
 # - >=5 delimiter-bounded chars containing digit or symbol [: = _ + / -], OR
 # - >=5 delimiter-bounded chars containing [a-z] AND an uppercase [A-Z] at index >= 1
 #   (catches AbCdEf, mySecret, dXNlcjpwYXNz while excluding TitleCase prose like Budget/Streaming/Header and ALLCAPS).
 _CRED_TOKEN_PAT = (
-    r"""(?:"[^"]*(?:""" + '"' + _GLUED_TAIL_ANY + r""")?|'[^']*(?:'""" + _GLUED_TAIL_ANY + r""")?"""
-    r"""|(?:(?=[^\s,;"'}\]]*[\d:=_+/-])|(?=[^\s,;"'}\]]*[a-z])(?=[^\s,;"'}\]][^\s,;"'}\]]*[A-Z]))[^\s,;"'}\]]{5,})"""
+    r"""(?:"""
+    + _QUOTED_DQ_ANY
+    + r"""|"""
+    + _QUOTED_SQ_ANY
+    + r"""|(?:(?=[^\s,;"'}\]]*[\d:=_+/-])|(?=[^\s,;"'}\]]*[a-z])(?=[^\s,;"'}\]][^\s,;"'}\]]*[A-Z]))[^\s,;"'}\]]{5,})"""
 )
+_SCHEME_TRAILING_TOK = r"""(?:""" + _CRED_TOKEN_PAT + r"""|[^\s,;"'}\]]{8,})"""
 _BARE_CRED_VALUE = (
     r"(?:"
     + _REDACTED_RUN_ANY
-    + r"|\[REDACTED(?![A-Za-z0-9\]])"
+    + r"|\[REDACTED(?!\])[^\s,;" + '"' + r"'}\]]*+\]?+"
     + _GLUED_TAIL_ANY
     + r"|"
     + _CRED_TOKEN_PAT
@@ -71,10 +100,10 @@ _BARE_CRED_VALUE = (
 )
 # Paired-quote strict [REDACTED] negative lookaheads:
 # Rejects [REDACTED]], [REDACTED]leaked, [REDACTED]"leaked, [REDACTED (unclosed), and single/multi-char glued punctuation suffixes.
-# Allows clean [REDACTED] followed by whitespace/delimiter or trailing closing punctuation run before whitespace/delimiter/EOF.
-_CLEAN_TAIL = r"""(?:[\s,;&]|[:.)}]++(?=[\s,;&]|$)|$)"""
+# Allows clean [REDACTED] followed by whitespace/delimiter or trailing closing punctuation run (incl. }]/];) before whitespace/delimiter/EOF.
+_CLEAN_TAIL = r"""(?:[\s,;&]|[:.)}]++(?:\]++(?=[\s,;&]|$)|(?=[\s,;&]|$))|$)"""
 _CLEAN_QUOTED_TAIL = r"""(?:[\s,;&]|[:.)}\]]++(?=[\s,;&]|$)|$)"""
-_CLEAN_KV_TAIL = r"""(?:[&\s#,;]|[:.)}]++(?=[&\s#,;]|$)|$)"""
+_CLEAN_KV_TAIL = r"""(?:[&\s#,;]|[:.)}]++(?:\]++(?=[&\s#,;]|$)|(?=[&\s#,;]|$))|$)"""
 _CLEAN_KV_QUOTED_TAIL = r"""(?:[&\s#,;]|[:.)}\]]++(?=[&\s#,;]|$)|$)"""
 
 _CLEAN_REDACTED_LA = (
@@ -103,26 +132,61 @@ _CLEAN_AUTH_REDACTED_LA = (
 _AUTH_HEADER_REDACT_RE = re.compile(
     r"""(?i)\b(authorization|proxy-authorization)\s*[:=]\s*"""
     + _CLEAN_AUTH_REDACTED_LA
-    + r"""(?:(?:[A-Za-z0-9._-]+\s+)?"""
+    + r"""(?:(?:[A-Za-z0-9._-]+\s+)?(?:"""
+    + _AUTH_PARAM_LIST
+    + r"""|"""
     + _VAL_ANY
-    + r""")"""
+    + r"""))"""
 )
 _AUTH_HEADER_DETECT_RE = re.compile(
     r"""(?i)\b(authorization|proxy-authorization)\s*[:=]\s*"""
     + _CLEAN_AUTH_REDACTED_LA
-    + r"""(?:(?:[A-Za-z0-9._-]+\s+)?"""
+    + r"""(?:(?:[A-Za-z0-9._-]+\s+)?(?:"""
+    + _AUTH_PARAM_LIST
+    + r"""|"""
     + _VAL_ANY
-    + r""")"""
+    + r"""))"""
 )
-# Redact/detect trailing credential-shaped or quoted tokens after Authorization: [REDACTED] (no global (?i)!).
+# Redact/detect trailing credential-shaped/quoted tokens or auth-params after [REDACTED] (no global (?i)!).
+# Exclude immediately following header labels so adjacent "Authorization: [REDACTED]" is preserved (M30-P9R5-L2).
+_NEXT_HEADER_LABEL_LA = (
+    r"""(?!(?i:authorization|proxy-authorization|xi-api-key|x-api-key|x-goog-api-key|api-subscription-key)\s*[:=])"""
+)
 _REDACTED_CRED_AFTER_REDACT_RE = re.compile(
-    r"""\b((?i:authorization|proxy-authorization)\s*[:=]\s*(?:[A-Za-z0-9._-]+\s+)?["']?\[REDACTED\]['"]?)(?:\s+"""
+    r"""\b((?i:authorization|proxy-authorization)\s*[:=]\s*(?:(?i:bearer|basic|token|digest|apikey)\s+["']?\[REDACTED\]['"]?(?=\s+"""
+    + _NEXT_HEADER_LABEL_LA
+    + _SCHEME_TRAILING_TOK
+    + r""")|(?:[A-Za-z0-9._-]+\s+)?["']?\[REDACTED\]['"]?(?=\s+"""
+    + _NEXT_HEADER_LABEL_LA
     + _CRED_TOKEN_PAT
+    + r"""))|\b(?i:bearer|apikey)\s+["']?\[REDACTED\]['"]?(?=\s+"""
+    + _NEXT_HEADER_LABEL_LA
+    + _SCHEME_TRAILING_TOK
+    + r"""))(?:\s+"""
+    + _NEXT_HEADER_LABEL_LA
+    + _SCHEME_TRAILING_TOK
     + r""")+"""
 )
 _REDACTED_CRED_AFTER_DETECT_RE = re.compile(
-    r"""\b(?i:authorization|proxy-authorization)\s*[:=]\s*(?:[A-Za-z0-9._-]+\s+)?["']?\[REDACTED\]['"]?\s+"""
+    r"""\b(?:(?i:authorization|proxy-authorization)\s*[:=]\s*(?:(?i:bearer|basic|token|digest|apikey)\s+["']?\[REDACTED\]['"]?\s+"""
+    + _NEXT_HEADER_LABEL_LA
+    + _SCHEME_TRAILING_TOK
+    + r"""|(?:[A-Za-z0-9._-]+\s+)?["']?\[REDACTED\]['"]?\s+"""
+    + _NEXT_HEADER_LABEL_LA
     + _CRED_TOKEN_PAT
+    + r""")|(?i:bearer|apikey)\s+["']?\[REDACTED\]['"]?\s+"""
+    + _NEXT_HEADER_LABEL_LA
+    + _SCHEME_TRAILING_TOK
+    + r""")"""
+)
+_REDACTED_AUTH_PARAM_AFTER_REDACT_RE = re.compile(
+    r"""\b((?i:authorization|proxy-authorization)\s*[:=]\s*(?:[A-Za-z0-9._-]+\s+)?["']?\[REDACTED\]['"]?|(?i:digest)\s+["']?\[REDACTED\]['"]?)(?:\s*+,\s*+"""
+    + _AUTH_PARAM_ITEM
+    + r""")+"""
+)
+_REDACTED_AUTH_PARAM_AFTER_DETECT_RE = re.compile(
+    r"""\b(?:(?i:authorization|proxy-authorization)\s*[:=]\s*(?:[A-Za-z0-9._-]+\s+)?["']?\[REDACTED\]['"]?|(?i:digest)\s+["']?\[REDACTED\]['"]?)\s*+,\s*+"""
+    + _AUTH_PARAM_ITEM
 )
 _OTHER_HEADER_REDACT_RE = re.compile(
     r"""(?i)\b(xi-api-key|x-api-key|x-goog-api-key|api-subscription-key)\s*([:=])\s*"""
@@ -135,24 +199,56 @@ _OTHER_HEADER_DETECT_RE = re.compile(
     + _VAL_ANY
 )
 _KV_SECRET_REDACT_RE = re.compile(
-    r"""(?i)((?:[?&]|\b)["']?(?:key|api_key|apikey|token|access_token|auth|client_secret|password|secret_key|secret)["']?\s*=\s*)"""
+    r"""(?i)((?<![A-Za-z0-9_-])["']?"""
+    + _KV_KEY_NAMES
+    + r"""["']?\s*=\s*)"""
     + _CLEAN_KV_REDACTED_LA
+    + _KV_SCHEME_PREFIX
+    + r"""(?:"""
+    + _AUTH_PARAM_LIST
+    + r"""|"""
     + _VAL_KV_EQ
+    + r""")"""
 )
 _KV_SECRET_DETECT_RE = re.compile(
-    r"""(?i)(?:[?&]|\b)["']?(?:key|api_key|apikey|token|access_token|auth|client_secret|password|secret_key|secret)["']?\s*=\s*"""
+    r"""(?i)(?<![A-Za-z0-9_-])["']?"""
+    + _KV_KEY_NAMES
+    + r"""["']?\s*=\s*"""
     + _CLEAN_KV_REDACTED_LA
+    + _KV_SCHEME_PREFIX
+    + r"""(?:"""
+    + _AUTH_PARAM_LIST
+    + r"""|"""
     + _VAL_KV_EQ
+    + r""")"""
 )
 _JSON_KV_SECRET_REDACT_RE = re.compile(
-    r"""(?i)((?:\b(?:api_key|apikey|token|access_token|auth|client_secret|password|secret_key|secret)\s*:\s*|["'](?:key|api_key|apikey|token|access_token|auth|client_secret|password|secret_key|secret)["']\s*:\s*))"""
+    r"""(?i)((?:\b"""
+    + _JSON_UNQUOTED_KEY_NAMES
+    + r"""\s*:\s*|["']"""
+    + _KV_KEY_NAMES
+    + r"""["']\s*:\s*))"""
     + _CLEAN_REDACTED_LA
+    + _KV_SCHEME_PREFIX
+    + r"""(?:"""
+    + _AUTH_PARAM_LIST
+    + r"""|"""
     + _VAL_ANY
+    + r""")"""
 )
 _JSON_KV_SECRET_DETECT_RE = re.compile(
-    r"""(?i)(?:\b(?:api_key|apikey|token|access_token|auth|client_secret|password|secret_key|secret)\s*:\s*|["'](?:key|api_key|apikey|token|access_token|auth|client_secret|password|secret_key|secret)["']\s*:\s*)"""
+    r"""(?i)(?:\b"""
+    + _JSON_UNQUOTED_KEY_NAMES
+    + r"""\s*:\s*|["']"""
+    + _KV_KEY_NAMES
+    + r"""["']\s*:\s*)"""
     + _CLEAN_REDACTED_LA
+    + _KV_SCHEME_PREFIX
+    + r"""(?:"""
+    + _AUTH_PARAM_LIST
+    + r"""|"""
     + _VAL_ANY
+    + r""")"""
 )
 # Bare auth schemes redacted/detected regardless of max_chars (M30-P9-H1, P9R2-H1/L1).
 # Do NOT add global (?i) on _BARE_CRED_SCHEME_* so mixed-case lookahead stays case-sensitive.
@@ -163,10 +259,22 @@ _BARE_STRICT_SCHEME_DETECT_RE = re.compile(
     r"""(?i)\b(?:bearer|apikey)\s+""" + _CLEAN_REDACTED_LA + _VAL_ANY
 )
 _BARE_CRED_SCHEME_REDACT_RE = re.compile(
-    r"""\b((?i:basic|token|digest))\s+""" + _CLEAN_REDACTED_LA + _BARE_CRED_VALUE
+    r"""\b((?i:basic|token|digest))\s+"""
+    + _CLEAN_REDACTED_LA
+    + r"""(?:"""
+    + _AUTH_PARAM_LIST
+    + r"""|"""
+    + _BARE_CRED_VALUE
+    + r""")"""
 )
 _BARE_CRED_SCHEME_DETECT_RE = re.compile(
-    r"""\b(?i:basic|token|digest)\s+""" + _CLEAN_REDACTED_LA + _BARE_CRED_VALUE
+    r"""\b(?i:basic|token|digest)\s+"""
+    + _CLEAN_REDACTED_LA
+    + r"""(?:"""
+    + _AUTH_PARAM_LIST
+    + r"""|"""
+    + _BARE_CRED_VALUE
+    + r""")"""
 )
 # Alphanumeric lookbehind + min payload length 8 avoids redacting words like task_1 or disk-12.
 _TOKEN_PREFIX_RE = re.compile(
@@ -181,7 +289,7 @@ _TOKEN_PREFIX_RE = re.compile(
     r")"
 )
 _INLINE_OTP_RE = re.compile(
-    r"(?i)\b((?:otp|one[- ]time(?: pass(?:word|code))?|verification\s+code|passcode|security\s+code)\s*(?:is|[:=])?\s*)(?!\d{4}-\d{2}-\d{2}\b)\d(?:[ -]?\d){3,7}\b"
+    r"""(?i)\b((?:otp_code|otp|one[- ]time(?:[ -]pass(?:word|code))?|verification\s++code|passcode|security\s++code)(?:\s*+(?:is\b|[:=]))?\s*+["']?)(?!\d{4}-\d{2}-\d{2}\b)\d(?:[ -]++\d|\d){3,7}\b"""
 )
 _INDIAN_OR_PLUS_PHONE_RE = re.compile(
     r"(?<!\w)(?:\+?91[\s-]?)?(?:[6-9]\d{4}[\s-]?\d{5}|[6-9]\d{2}[\s-]?\d{3}[\s-]?\d{4})(?!\w)"
@@ -228,6 +336,17 @@ def _clean_secrets(secrets: Iterable[str]) -> list[str]:
     )
 
 
+_DANGLING_TRUNC_SECRET_LABEL_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:"""
+    r"""["']?(?i:authorization|proxy-authorization)["']?\s*+[:=]\s*+["']?(?:(?i:bearer|apikey|basic|token|digest)\s++)*+(?:[A-Za-z0-9._-]++(?:\s++["']?)?)?"""
+    r"""|["']?(?i:xi-api-key|x-api-key|x-goog-api-key|api-subscription-key|"""
+    + _KV_KEY_NAMES
+    + r""")["']?\s*+[:=]\s*+["']?"""
+    r"""|\b(?i:bearer|apikey|basic|token|digest)\s++["']?"""
+    r""")\s*+$"""
+)
+
+
 def _safe_truncate(text: str, max_chars: int) -> str:
     if max_chars <= 0:
         return ""
@@ -237,11 +356,20 @@ def _safe_truncate(text: str, max_chars: int) -> str:
         return text[:max_chars]
     cut = text[: max_chars - 3]
     last_open = cut.rfind("[")
+    trimmed_redaction = False
     if last_open != -1 and (
         "[REDACTED]".startswith(cut[last_open:])
         or "[REDACTED_OTP]".startswith(cut[last_open:])
     ):
         cut = cut[:last_open]
+        trimmed_redaction = True
+    if trimmed_redaction or _DANGLING_TRUNC_SECRET_LABEL_RE.search(cut):
+        # Drop dangling header/key/scheme labels (up to 6 passes for chained mid-scheme cuts).
+        for _ in range(6):
+            new_cut = _DANGLING_TRUNC_SECRET_LABEL_RE.sub("", cut)
+            if new_cut == cut:
+                break
+            cut = new_cut
     return cut.rstrip() + "..."
 
 
@@ -261,9 +389,10 @@ def sanitize_benchmark_text(
     for secret in cleaned_secrets:
         cleaned = cleaned.replace(secret, "[REDACTED]")
 
-    # Step 2: Auth-scheme-aware Authorization / Proxy-Authorization FIRST, then trailing cred tokens.
+    # Step 2: Auth-scheme-aware Authorization / Proxy-Authorization FIRST, then trailing tokens/auth-params.
     cleaned = _AUTH_HEADER_REDACT_RE.sub(r"\1: [REDACTED]", cleaned)
     cleaned = _REDACTED_CRED_AFTER_REDACT_RE.sub(r"\1", cleaned)
+    cleaned = _REDACTED_AUTH_PARAM_AFTER_REDACT_RE.sub(r"\1", cleaned)
     # Step 3: Remaining headers, query/kv secrets, JSON/colon kv secrets, bare schemes, prefixes, OTPs.
     cleaned = _OTHER_HEADER_REDACT_RE.sub(r"\1\2[REDACTED]", cleaned)
     cleaned = _KV_SECRET_REDACT_RE.sub(r"\1[REDACTED]", cleaned)
@@ -315,7 +444,11 @@ def _scan_string_for_secrets(text: str, cleaned_secrets: list[str]) -> list[str]
         if secret in text:
             hits.append("configured_secret")
             break
-    if _AUTH_HEADER_DETECT_RE.search(text) or _REDACTED_CRED_AFTER_DETECT_RE.search(text):
+    if (
+        _AUTH_HEADER_DETECT_RE.search(text)
+        or _REDACTED_CRED_AFTER_DETECT_RE.search(text)
+        or _REDACTED_AUTH_PARAM_AFTER_DETECT_RE.search(text)
+    ):
         hits.append("auth_header_secret")
     if _OTHER_HEADER_DETECT_RE.search(text):
         hits.append("api_key_header")

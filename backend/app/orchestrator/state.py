@@ -45,6 +45,7 @@ class OrchestratorGraphState(TypedDict, total=False):
     session_id: str
     user_transcript: str
     session_state: SessionState
+    loaded_state_version: int
     classification: IntentClassification
     route: str
     resumed_from_auth: bool

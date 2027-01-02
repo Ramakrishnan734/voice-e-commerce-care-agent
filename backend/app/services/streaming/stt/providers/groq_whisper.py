@@ -10,9 +10,8 @@ from collections.abc import AsyncIterator
 import logging
 from typing import Optional
 
-import anyio
-
 from app.contracts.stt_contracts import AudioValidationError, STTProviderError
+from app.core.async_safety import _retrieve_task_exception, run_shielded_cleanup
 from app.core.live_provider_gate import is_valid_api_key
 from app.core.logging import sanitize_log_text
 from app.services.streaming.lifecycle import TurnCancellationToken
@@ -316,18 +315,21 @@ class GroqWhisperBatchSTTSession(StreamingSTTSession):
         self._transcribe_task = None
         if task is not None and task is not current and not task.done():
             task.cancel()
-        with anyio.CancelScope(shield=True):
-            try:
-                if task is not None and task is not current:
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.gather(task, return_exceptions=True),
-                            timeout=1.0,
-                        )
-                    except asyncio.TimeoutError:
-                        pass
-            finally:
-                self._push_sentinel()
+            task.add_done_callback(_retrieve_task_exception)
+        async def _close_inner() -> None:
+            if task is not None and task is not current:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(task, return_exceptions=True),
+                        timeout=1.0,
+                    )
+                except asyncio.TimeoutError:
+                    task.add_done_callback(_retrieve_task_exception)
+
+        try:
+            await run_shielded_cleanup(_close_inner(), timeout=1.5, suppress_exceptions=True)
+        finally:
+            self._push_sentinel()
 
 
 class GroqWhisperBatchSTTProvider(StreamingSTTProvider):

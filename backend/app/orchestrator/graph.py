@@ -6,8 +6,9 @@ import logging
 import time
 from typing import Literal, Optional
 
-import anyio
 from langgraph.graph import END, START, StateGraph
+
+from app.core.async_safety import drain_tasks_shielded
 
 from app.agents.auth_agent import AuthAgent
 from app.contracts.agent_contracts import (
@@ -238,7 +239,7 @@ class OrchestratorGraph:
         t_read = time.perf_counter()
         snapshot = await self._session_store.get_session(session_id)
         latencies["redis_read_ms"] = round((time.perf_counter() - t_read) * 1000.0, 2)
-        if snapshot is None or snapshot.status == "ended":
+        if snapshot is None or snapshot.status != "active":
             return StreamingTurnOutcome(committed=False, superseded_reason="session_ended", latency_ms=latencies)
 
         # Capture base_meta BEFORE downgrading expired auth on local classifier copy (H-3).
@@ -249,6 +250,7 @@ class OrchestratorGraph:
         t_classify = time.perf_counter()
         classify_task = asyncio.create_task(self._classifier.classify(transcript, classifier_snapshot))
         cancel_wait_task = asyncio.create_task(cancel_token.cancel_event.wait())
+        drain_deadline: Optional[float] = None
         try:
             done, pending = await asyncio.wait(
                 {classify_task, cancel_wait_task},
@@ -257,8 +259,9 @@ class OrchestratorGraph:
             for task in pending:
                 task.cancel()
             if pending:
-                with anyio.CancelScope(shield=True):
-                    await asyncio.gather(*pending, return_exceptions=True)
+                drain_deadline = time.monotonic() + 1.5
+                remaining = max(0.0, drain_deadline - time.monotonic())
+                await drain_tasks_shielded(list(pending), timeout=remaining)
 
             if cancel_wait_task in done and cancel_token.is_cancelled:
                 return StreamingTurnOutcome(
@@ -268,11 +271,17 @@ class OrchestratorGraph:
                 )
             classification = classify_task.result()
         except asyncio.CancelledError:
-            for task in (classify_task, cancel_wait_task):
-                if not task.done():
-                    task.cancel()
-            with anyio.CancelScope(shield=True):
-                await asyncio.gather(classify_task, cancel_wait_task, return_exceptions=True)
+            unfinished = [t for t in (classify_task, cancel_wait_task) if not t.done()]
+            for task in unfinished:
+                task.cancel()
+            if unfinished:
+                if drain_deadline is None:
+                    drain_deadline = time.monotonic() + 1.5
+                remaining = max(0.0, drain_deadline - time.monotonic())
+                try:
+                    await drain_tasks_shielded(unfinished, timeout=remaining)
+                except asyncio.CancelledError:
+                    pass
             if cancel_token.is_cancelled:
                 return StreamingTurnOutcome(
                     committed=False,
@@ -484,7 +493,7 @@ class OrchestratorGraph:
                 wait_timeout=lock_wait_timeout,
             ):
                 latest = await self._session_store.get_session(session_id)
-                if latest is None or latest.status == "ended":
+                if latest is None or latest.status != "active":
                     return _log_outcome("skipped_ended")
 
                 target_turn = None
@@ -513,6 +522,28 @@ class OrchestratorGraph:
         except (SessionLockTimeoutError, SessionStoreError):
             return _log_outcome("timeout")
 
+    async def _save_session_cas_or_clear_otp(
+        self,
+        session_state,
+        *,
+        expected_version: int,
+    ) -> None:
+        session_id = session_state.session_id
+        try:
+            await self._session_store.save_session_cas(
+                session_state, expected_version=expected_version
+            )
+        except SessionNotFoundError:
+            if self._otp_delivery is not None:
+                self._otp_delivery.clear_dev_otp(session_id)
+            raise
+        except SessionVersionConflictError as exc:
+            if self._otp_delivery is not None:
+                self._otp_delivery.clear_dev_otp(session_id)
+            if exc.reason == "session_ended":
+                raise SessionNotFoundError(session_id) from exc
+            raise
+
     async def verify_otp_for_session(
         self,
         session_id: str,
@@ -530,8 +561,11 @@ class OrchestratorGraph:
             t_read = time.perf_counter()
             session_state = await self._session_store.get_session(session_id)
             latencies["redis_read_ms"] = round((time.perf_counter() - t_read) * 1000.0, 2)
-            if session_state is None:
+            if session_state is None or session_state.status != "active":
+                if self._otp_delivery is not None:
+                    self._otp_delivery.clear_dev_otp(session_id)
                 raise SessionNotFoundError(session_id)
+            loaded_version = session_state.state_version
 
             auth_agent = self._agents.get("auth")
             if not isinstance(auth_agent, AuthAgent):
@@ -548,7 +582,9 @@ class OrchestratorGraph:
                 if self._otp_delivery is not None:
                     self._otp_delivery.clear_dev_otp(session_id)
                 t_write = time.perf_counter()
-                await self._session_store.save_session(session_state)
+                await self._save_session_cas_or_clear_otp(
+                    session_state, expected_version=loaded_version
+                )
                 latencies["redis_write_ms"] = round((time.perf_counter() - t_write) * 1000.0, 2)
                 latencies["orchestrator_total_ms"] = round(
                     (time.perf_counter() - started) * 1000.0, 2
@@ -715,7 +751,9 @@ class OrchestratorGraph:
             )
 
             t_write = time.perf_counter()
-            await self._session_store.save_session(session_state)
+            await self._save_session_cas_or_clear_otp(
+                session_state, expected_version=loaded_version
+            )
             latencies["redis_write_ms"] = round((time.perf_counter() - t_write) * 1000.0, 2)
             latencies["orchestrator_total_ms"] = round(
                 (time.perf_counter() - started) * 1000.0, 2
@@ -750,8 +788,11 @@ class OrchestratorGraph:
             t_read = time.perf_counter()
             session_state = await self._session_store.get_session(session_id)
             latencies["redis_read_ms"] = round((time.perf_counter() - t_read) * 1000.0, 2)
-            if session_state is None:
+            if session_state is None or session_state.status != "active":
+                if self._otp_delivery is not None:
+                    self._otp_delivery.clear_dev_otp(session_id)
                 raise SessionNotFoundError(session_id)
+            loaded_version = session_state.state_version
 
             auth_agent = self._agents.get("auth")
             if not isinstance(auth_agent, AuthAgent):
@@ -765,7 +806,11 @@ class OrchestratorGraph:
             ):
                 session_state.auth.auth_stage = "locked"
                 session_state.auth.otp_challenge = None
-                await self._session_store.save_session(session_state)
+                if self._otp_delivery is not None:
+                    self._otp_delivery.clear_dev_otp(session_id)
+                await self._save_session_cas_or_clear_otp(
+                    session_state, expected_version=loaded_version
+                )
                 latencies["orchestrator_total_ms"] = round(
                     (time.perf_counter() - started) * 1000.0, 2
                 )
@@ -858,7 +903,9 @@ class OrchestratorGraph:
                 apply_auth_update(session_state, output.context_updates.auth_update)
 
             t_write = time.perf_counter()
-            await self._session_store.save_session(session_state)
+            await self._save_session_cas_or_clear_otp(
+                session_state, expected_version=loaded_version
+            )
             latencies["redis_write_ms"] = round((time.perf_counter() - t_write) * 1000.0, 2)
             latencies["orchestrator_total_ms"] = round(
                 (time.perf_counter() - started) * 1000.0, 2

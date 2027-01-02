@@ -21,7 +21,11 @@ from app.orchestrator.intent_classifier import IntentClassification, IntentClass
 from app.orchestrator.state import OrchestratorGraphState
 from app.repositories.customer_repository import normalize_mobile_number
 from app.services.otp import OTPDeliveryService, hash_mobile_for_rate_limit
-from app.services.session_store import RedisSessionStore, SessionNotFoundError
+from app.services.session_store import (
+    RedisSessionStore,
+    SessionNotFoundError,
+    SessionVersionConflictError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -270,7 +274,7 @@ class OrchestratorNodes:
         set_session_id(session_id)
         started = time.perf_counter()
         session_state = await self._session_store.get_session(session_id)
-        if session_state is None:
+        if session_state is None or session_state.status != "active":
             raise SessionNotFoundError(session_id)
 
         downgrade_expired_auth(session_state)
@@ -279,6 +283,7 @@ class OrchestratorNodes:
         latencies["redis_read_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
         return {
             "session_state": session_state,
+            "loaded_state_version": session_state.state_version,
             "stage_latencies": latencies,
             "resumed_from_auth": False,
             "auth_prefix": "",
@@ -416,8 +421,9 @@ class OrchestratorNodes:
         sub_action = "request_otp"
 
         # Enforce cross-session Redis rate limits before invoking stateless AuthAgent.
-        normalized_mobile = normalize_mobile_number(
-            classification.entities.mobile_number or state["user_transcript"]
+        normalized_mobile = (
+            normalize_mobile_number(classification.entities.mobile_number)
+            or normalize_mobile_number(state["user_transcript"])
         )
         if normalized_mobile is not None and not session_state.auth.is_valid_otp_session():
             secret_key = self._settings.effective_otp_secret_key()
@@ -428,6 +434,8 @@ class OrchestratorNodes:
             ):
                 session_state.auth.auth_stage = "locked"
                 session_state.auth.otp_challenge = None
+                if self._otp_delivery is not None:
+                    self._otp_delivery.clear_dev_otp(session_state.session_id)
                 return {
                     "session_state": session_state,
                     "response_text": (
@@ -787,13 +795,33 @@ class OrchestratorNodes:
                 assistant_delivery_status=delivery_status,  # type: ignore[arg-type]
                 response_id=state.get("response_id"),
             )
-            if expected_cas_version is not None:
-                await self._session_store.save_session_cas(
-                    session_state,
-                    expected_version=expected_cas_version,
-                )
+            cas_version = (
+                expected_cas_version
+                if expected_cas_version is not None
+                else state.get("loaded_state_version")
+            )
+            if cas_version is not None:
+                try:
+                    await self._session_store.save_session_cas(
+                        session_state,
+                        expected_version=cas_version,
+                    )
+                except SessionNotFoundError:
+                    if self._otp_delivery is not None:
+                        self._otp_delivery.clear_dev_otp(session_id)
+                    raise
+                except SessionVersionConflictError as exc:
+                    if self._otp_delivery is not None:
+                        self._otp_delivery.clear_dev_otp(session_id)
+                    if expected_cas_version is None and exc.reason == "session_ended":
+                        raise SessionNotFoundError(session_id) from exc
+                    raise
             else:
-                await self._session_store.save_session(session_state)
+                if self._otp_delivery is not None:
+                    self._otp_delivery.clear_dev_otp(session_id)
+                raise SessionVersionConflictError(
+                    session_id, -1, reason="missing_cas_version"
+                )
 
         latencies = dict(state.get("stage_latencies") or {})
         latencies["redis_write_ms"] = round((time.perf_counter() - started) * 1000.0, 2)

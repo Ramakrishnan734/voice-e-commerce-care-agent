@@ -6,8 +6,11 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
-import anyio
-
+from app.core.async_safety import (
+    _retrieve_task_exception,
+    drain_tasks_shielded,
+    run_shielded_cleanup,
+)
 from app.core.config import Settings
 from app.core.logging import set_stream_context
 from app.orchestrator.graph import OrchestratorGraph
@@ -804,11 +807,14 @@ class StreamingResponseCoordinator:
                         },
                     },
                 )
+            cancelled_in_finally = False
             if sender_task is not None and not sender_task.done():
                 sender_task.cancel()
-                with anyio.move_on_after(0.5, shield=True):
-                    await asyncio.gather(sender_task, return_exceptions=True)
-            with anyio.move_on_after(1.0, shield=True):
+                try:
+                    await drain_tasks_shielded([sender_task], timeout=0.5)
+                except asyncio.CancelledError:
+                    cancelled_in_finally = True
+            async def _close_tts_session() -> None:
                 try:
                     if tts_token.is_cancelled:
                         await tts_session.cancel(tts_token.reason or "cancelled")
@@ -816,8 +822,17 @@ class StreamingResponseCoordinator:
                         await tts_session.close()
                 except Exception:
                     pass
+
+            try:
+                await run_shielded_cleanup(
+                    _close_tts_session(), timeout=1.0, suppress_exceptions=True
+                )
+            except asyncio.CancelledError:
+                cancelled_in_finally = True
             session.set_tts_session_active(False, owner=tts_token)
             parent_token.detach_child(tts_token)
+            if cancelled_in_finally:
+                raise asyncio.CancelledError()
 
         if emit_end_event:
             self._emit_tts_audio_end(
@@ -1618,23 +1633,62 @@ class StreamingResponseCoordinator:
                 and (is_cancelled_exit or stream_fallback_reason is not None)
             ):
                 pending_stall_put.cancel()
-            if stream_task is not None:
-                await asyncio.gather(stream_task, return_exceptions=True)
-            if pending_stall_put is not None:
-                await asyncio.gather(pending_stall_put, return_exceptions=True)
-                pending_stall_put = None
-            if provider_gen is not None:
-                try:
-                    await provider_gen.aclose()
-                except Exception as exc:
-                    logger.warning(
-                        "Failed closing LLM provider generator",
-                        extra={"event": "llm.generator_close_error", "data": {"error_type": type(exc).__name__}},
-                    )
-            if is_cancelled_exit and tts_consumer_task is not None:
-                with anyio.move_on_after(0.8, shield=True):
-                    await asyncio.gather(tts_consumer_task, return_exceptions=True)
+            _stream_task = stream_task
+            _pending_stall_put = pending_stall_put
+            _provider_gen = provider_gen
+            _tts_consumer_task = tts_consumer_task if is_cancelled_exit else None
+            pending_stall_put = None
+            if is_cancelled_exit:
                 tts_consumer_task = None
+
+            if _stream_task is not None and not _stream_task.done():
+                _stream_task.add_done_callback(_retrieve_task_exception)
+            if _pending_stall_put is not None and not _pending_stall_put.done():
+                _pending_stall_put.add_done_callback(_retrieve_task_exception)
+            if _tts_consumer_task is not None and not _tts_consumer_task.done():
+                _tts_consumer_task.add_done_callback(_retrieve_task_exception)
+
+            async def _outer_cleanup() -> None:
+                if _stream_task is not None:
+                    try:
+                        await drain_tasks_shielded([_stream_task], timeout=0.4)
+                    except Exception:
+                        pass
+                if _pending_stall_put is not None:
+                    try:
+                        await drain_tasks_shielded([_pending_stall_put], timeout=0.15)
+                    except Exception:
+                        pass
+                if _provider_gen is not None:
+                    try:
+                        await asyncio.wait_for(_provider_gen.aclose(), timeout=0.25)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed closing LLM provider generator",
+                            extra={
+                                "event": "llm.generator_close_error",
+                                "data": {"error_type": type(exc).__name__},
+                            },
+                        )
+                if _tts_consumer_task is not None:
+                    try:
+                        await drain_tasks_shielded([_tts_consumer_task], timeout=0.7)
+                    except Exception:
+                        pass
+
+            try:
+                await run_shielded_cleanup(_outer_cleanup(), timeout=1.8, suppress_exceptions=True)
+            except asyncio.CancelledError:
+                if llm_permit is not None:
+                    llm_permit.release()
+                if tts_stopped_event is not None:
+                    tts_stopped_event.set()
+                if tts_state is not None:
+                    tts_state.tts_token.cancel(token.reason or "cancelled")
+                if tts_consumer_task is not None and not tts_consumer_task.done():
+                    tts_consumer_task.cancel()
+                    tts_consumer_task.add_done_callback(_retrieve_task_exception)
+                raise
 
         if not self._is_active(session, token):
             if llm_permit is not None:
@@ -1662,7 +1716,16 @@ class StreamingResponseCoordinator:
                     )
                     # Case A: pre-audio fallback -> poison-discard old TTS session and re-synth if healthy.
                     tts_state.tts_token.cancel("llm_fallback_pre_audio_poisoned")
-                    await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                    try:
+                        await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        if not tts_consumer_task.done():
+                            tts_consumer_task.cancel()
+                        try:
+                            await drain_tasks_shielded([tts_consumer_task], timeout=0.8)
+                        except asyncio.CancelledError:
+                            pass
+                        raise
                     tts_consumer_task = None
                     case_a_retry = can_retry
                 else:
@@ -1671,7 +1734,16 @@ class StreamingResponseCoordinator:
                         tts_state.tts_fallback_reason = "llm_fallback_after_audio_start"
                     tts_state.tts_token.cancel("llm_fallback_after_audio_start")
                     session.purge_stale_downlink()
-                    await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                    try:
+                        await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        if not tts_consumer_task.done():
+                            tts_consumer_task.cancel()
+                        try:
+                            await drain_tasks_shielded([tts_consumer_task], timeout=0.8)
+                        except asyncio.CancelledError:
+                            pass
+                        raise
                     tts_consumer_task = None
             end_payload = {
                 "full_text": result.response_text,
@@ -1747,8 +1819,10 @@ class StreamingResponseCoordinator:
                 tts_state.tts_token.cancel(token.reason or "cancelled")
                 if not tts_consumer_task.done():
                     tts_consumer_task.cancel()
-                with anyio.move_on_after(0.8, shield=True):
-                    await asyncio.gather(tts_consumer_task, return_exceptions=True)
+                try:
+                    await drain_tasks_shielded([tts_consumer_task], timeout=0.8)
+                except asyncio.CancelledError:
+                    pass
                 raise
             self._emit_tts_audio_end(
                 session=session,
